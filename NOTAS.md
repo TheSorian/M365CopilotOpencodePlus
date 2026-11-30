@@ -57,8 +57,8 @@ que esa incoherencia es detectable. Si no estás en España, cambia la zona.
 
 Recorte de tools: ACTIVADO con allowlist propia. De las tools que manda OpenCode se
 ofrecen las de código y consola (glob, grep, patch, question, read, shell, write, edit,
-apply_patch, skill, execute, webfetch, websearch) más las de Office. Se caen las
-`openchamber_*`, `subagent` y cualquier otro MCP que instales.
+apply_patch, skill, execute, webfetch, websearch) más las de Office. Se caen
+`subagent` y cualquier otro MCP que instales.
 Medido en el request real: 46.578 chars de prompt (allowlist del fork con 8 = 45.324;
 sin recorte con 16 = 51.516).
 
