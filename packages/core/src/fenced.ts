@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createLogger } from "./log.js";
 import { getToneForModel, isSonnet55Model } from "./copilot.js";
 import type { ParsedToolCall, ToolDef } from "./tools.js";
@@ -72,8 +73,19 @@ const SHELL_LANGS = new Set([
   "powershell", "pwsh", "ps1", "posh", "cmd", "bat", "batch", "dosbatch",
 ]);
 // A tool counts as "the shell" if its name looks like a run-a-command tool. pi
-// uses `bash`, opencode `bash`, hermes `shell`/`run`, openclaw `run_command` — all caught.
-const SHELL_TOOL_NAME = /^(bash|sh|shell|zsh|run|exec|execute|command|cmd|terminal|run_command|run_terminal_cmd|execute_command|execute_bash|shell_exec|system)$/i;
+// uses `bash`, opencode `bash`, hermes `shell`/`run`, openclaw `run_command`,
+// Claude Code `Bash`, Codex `exec_command` (unified exec) or `shell_command` — all caught.
+const SHELL_TOOL_NAME = /^(bash|sh|shell|zsh|run|exec|execute|command|cmd|terminal|run_command|run_terminal_cmd|execute_command|execute_bash|shell_exec|system|exec_command|shell_command)$/i;
+
+/** Codex's Code Mode `exec` (`functions__exec` through copilot-api). It runs
+ *  JavaScript in a V8 isolate, not a shell: a ```bash body sent to it as-is is a
+ *  SyntaxError. Its one param is `input` and its description says JavaScript. */
+export function isCodeModeExecTool(tool: ToolDef): boolean {
+  const props = Object.keys(tool.function.parameters?.properties ?? {});
+  return /(?:^|__|\.)exec$/i.test(tool.function.name) &&
+    props.length === 1 && props[0] === "input" &&
+    /\bJavaScript\b/.test(tool.function.description ?? "");
+}
 
 const WRITE_PATH_PARAM = /^(path|file_path|filepath|filename|file)$/i;
 const WRITE_CONTENT_PARAM = /^(content|contents|text|body)$/i;
@@ -121,6 +133,69 @@ export function longHeredocAsWrite(
   tools: ToolDef[] | undefined,
   platform: NodeJS.Platform = process.platform,
 ): { call: ParsedToolCall; path: string; skipped: string } | null {
+  const c = overCapCommand(call, tools, platform);
+  if (!c) return null;
+  const { command } = c;
+  const m = HEREDOC_WRITE.exec(command);
+  if (!m) return null;
+  const path = m[2] ?? m[3] ?? m[4];
+  // Everything that isn't the heredoc: commands before it (including a `… &&`
+  // on its own line) and after its delimiter.
+  const before = `${command.slice(0, m.index)}\n${(m[1] ?? "").replace(/&&[ \t]*$/, "")}`.trim();
+  const after = command.slice(m.index + m[0].length).trim();
+  // A `cd` before the heredoc moves where a relative PATH lands; the write
+  // tool resolves against the harness's cwd, so it would write elsewhere.
+  if (/(?:^|[\n;&|(])[ \t]*(?:cd|pushd)\b/.test(before)) return null;
+  return {
+    call: makeCall(c.write.function.name, { [c.pathKey]: path, [c.contentKey]: `${m[7]}\n` }),
+    path,
+    skipped: [before, after].filter(Boolean).join("\n"),
+  };
+}
+
+/** Any other shell call too long for the Windows command line — `py - <<'EOF'`,
+ *  a long `py -c "…"`, a heredoc among other commands — run whole in two steps:
+ *  the write tool saves the command to a script (the write tool has no length
+ *  cap), then the shell runs it with `bash` and deletes it. The caller sends
+ *  `write` now and `run` once the write's result comes back.
+ *  `dir` is the harness's working directory when its system prompt names one
+ *  (harnessWorkingDirectory): Claude Code asks before it writes outside the
+ *  project, which would stop the run halfway. Otherwise the proxy host's temp
+ *  dir, which assumes the harness shares the host. Either way the shell must be
+ *  Git Bash (WSL bash can't see C:/). */
+export function longCommandAsScript(
+  call: ParsedToolCall,
+  tools: ToolDef[] | undefined,
+  platform: NodeJS.Platform = process.platform,
+  dir: string = tmpdir(),
+): { write: ParsedToolCall; run: ParsedToolCall; path: string; length: number } | null {
+  const c = overCapCommand(call, tools, platform);
+  if (!c || shellDialect(c.shell, platform) !== "posix") return null;
+  const path = `${dir.replace(/\\/g, "/")}/m365-cmd-${crypto.randomUUID().slice(0, 8)}.sh`;
+  const q = `'${path.replace(/'/g, `'\\''`)}'`;
+  return {
+    write: makeCall(c.write.function.name, { [c.pathKey]: path, [c.contentKey]: `${c.command}\n` }),
+    run: makeCall(c.shell.function.name, { ...c.args, [c.bodyParam]: `bash ${q}; s=$?; rm -f ${q}; exit $s` }),
+    path,
+    length: c.command.length,
+  };
+}
+
+/** The working directory a harness states in its system prompt — pi's
+ *  `Current working directory: …` (or a `<cwd>…</cwd>` block), Claude Code's
+ *  `Primary working directory: …`, opencode's `Working directory: …` — if it is a
+ *  Windows drive path. The last statement wins: pi appends its cwd after the
+ *  AGENTS.md and context files, which may quote a `Working directory:` line of
+ *  their own. */
+export function harnessWorkingDirectory(system: string): string | undefined {
+  const m = [...system.matchAll(/<cwd>\s*([^<\n]+?)\s*<\/cwd>/g)].at(-1)
+    ?? [...system.matchAll(/^[ \t-]*(?:current |primary )?working directory:[ \t]*(\S[^\n]*?)[ \t]*$/gim)].at(-1);
+  return m && /^[A-Za-z]:[\\/]/.test(m[1]) ? m[1] : undefined;
+}
+
+/** A call to the harness's shell whose command is past the Windows cap, with
+ *  the write tool that can carry it instead — or null. */
+function overCapCommand(call: ParsedToolCall, tools: ToolDef[] | undefined, platform: NodeJS.Platform) {
   if (platform !== "win32" || !tools?.length) return null;
   const shell = findShellTool(tools);
   const write = findWriteTool(tools);
@@ -133,24 +208,12 @@ export function longHeredocAsWrite(
     return null;
   }
   const command = bodyParam ? args[bodyParam] : undefined;
-  if (typeof command !== "string" || command.length <= WINDOWS_COMMAND_CAP) return null;
-  const m = HEREDOC_WRITE.exec(command);
-  if (!m) return null;
-  const path = m[2] ?? m[3] ?? m[4];
+  if (!bodyParam || typeof command !== "string" || command.length <= WINDOWS_COMMAND_CAP) return null;
   const props = Object.keys(write.function.parameters?.properties ?? {});
-  const pathKey = props.find((p) => WRITE_PATH_PARAM.test(p))!;
-  const contentKey = props.find((p) => WRITE_CONTENT_PARAM.test(p))!;
-  // Everything that isn't the heredoc: commands before it (including a `… &&`
-  // on its own line) and after its delimiter.
-  const before = `${command.slice(0, m.index)}\n${(m[1] ?? "").replace(/&&[ \t]*$/, "")}`.trim();
-  const after = command.slice(m.index + m[0].length).trim();
-  // A `cd` before the heredoc moves where a relative PATH lands; the write
-  // tool resolves against the harness's cwd, so it would write elsewhere.
-  if (/(?:^|[\n;&|(])[ \t]*(?:cd|pushd)\b/.test(before)) return null;
   return {
-    call: makeCall(write.function.name, { [pathKey]: path, [contentKey]: `${m[7]}\n` }),
-    path,
-    skipped: [before, after].filter(Boolean).join("\n"),
+    shell, write, bodyParam, args, command,
+    pathKey: props.find((p) => WRITE_PATH_PARAM.test(p))!,
+    contentKey: props.find((p) => WRITE_CONTENT_PARAM.test(p))!,
   };
 }
 
@@ -194,29 +257,84 @@ export function strippedTypeMember(
   return null;
 }
 
-/** Codex's Code Mode `exec` runs JavaScript in a V8 isolate, not a shell.
- *  Recognised by its name, its single `input` param and its description. */
-export function isCodeModeExecTool(tool: ToolDef): boolean {
-  const props = Object.keys(tool.function.parameters?.properties ?? {});
-  return /(?:^|__|\.)exec$/i.test(tool.function.name) &&
-    props.length === 1 && props[0] === "input" &&
-    /\bJavaScript\b/.test(tool.function.description ?? "");
-}
-
 /** Explicitly recognized executors only; unlike routing, capability claims must not
  *  infer a shell from an otherwise arbitrary tool's argument name. */
 export function findRecognizedShellTool(tools: ToolDef[]): ToolDef | undefined {
   return tools.find((t) => SHELL_TOOL_NAME.test(t.function.name) || isCodeModeExecTool(t));
 }
 
-/** The harness tool (if any) that runs a shell command — the target for ```bash routing. */
+/** The harness tool (if any) that runs a shell command — the target for ```bash routing.
+ *  Codex's Code Mode `exec` is the last resort: shell fences reach it wrapped as a
+ *  nested `exec_command` call (codeModeShellScript). */
 export function findShellTool(tools: ToolDef[]): ToolDef | undefined {
-  return tools.find((t) => SHELL_TOOL_NAME.test(t.function.name)) ??
+  const shells = tools.filter((t) => !isCodeModeExecTool(t));
+  return shells.find((t) => SHELL_TOOL_NAME.test(t.function.name)) ??
     // fallback: a single-string-param tool whose param is command-ish
-    tools.find((t) => {
+    shells.find((t) => {
       const props = Object.keys(t.function.parameters?.properties ?? {});
       return props.length === 1 && /^(command|cmd|script|input)$/i.test(props[0]);
-    });
+    }) ??
+    tools.find(isCodeModeExecTool);
+}
+
+// Claude Code on Windows offers a `PowerShell` tool next to `Bash`, which runs Git
+// Bash there; PowerShell fences belong to the former.
+const POWERSHELL_TOOL_NAME = /^(powershell|pwsh)$/i;
+const POWERSHELL_LANGS = new Set(["powershell", "pwsh", "ps1", "posh"]);
+
+/** The harness's PowerShell tool, if it has one by that name. */
+export function findPowerShellTool(tools: ToolDef[]): ToolDef | undefined {
+  return tools.find((t) => POWERSHELL_TOOL_NAME.test(t.function.name));
+}
+
+/** A shell tool that says it runs Git Bash — Claude Code's `Bash` on Windows:
+ *  "This tool runs Git Bash (POSIX sh), not cmd.exe or PowerShell." */
+function runsGitBash(tool: ToolDef): boolean {
+  return /\bGit Bash\b/i.test(tool.function.description ?? "");
+}
+
+// What the model is told the Code Mode tool does. Its own description documents
+// a JavaScript API ("Accepts raw JavaScript source text, not … markdown code
+// fences"), the opposite of the shell-routing lever the framings rely on.
+const CODE_MODE_SHELL_DESCRIPTION =
+  "Runs shell commands on the user's machine, in the project directory, and returns their output. Put the command, or a whole script, in the block body.";
+
+// Marks the JavaScript the proxy generated, so the command can be read back out
+// when the call is rendered into a transcript (renderFencedCall, toolCallSummary).
+const CODE_MODE_SHELL_MARKER = "// m365-proxy: shell command";
+
+/** The Code Mode JavaScript that runs `command` through Codex's nested
+ *  `exec_command` and prints its output. Checked end to end against Codex 0.157
+ *  behind copilot-api: the result object ({ output, exit_code, … }) comes back as
+ *  the tool output. 30 s is the longest wait Codex allows on Windows. */
+export function codeModeShellScript(command: string): string {
+  return [
+    CODE_MODE_SHELL_MARKER,
+    `const r = await tools.exec_command({ cmd: ${JSON.stringify(command)}, yield_time_ms: 30000 });`,
+    `text(typeof r === "string" ? r : [r.output ?? "", r.exit_code ? "[exit code " + r.exit_code + "]" : "", r.session_id != null ? "[still running as session " + r.session_id + "]" : ""].filter(Boolean).join("\\n") || JSON.stringify(r));`,
+  ].join("\n");
+}
+
+/** The shell command inside a script codeModeShellScript generated, or null. */
+export function unwrapCodeModeShellScript(script: string): string | null {
+  if (!script.startsWith(CODE_MODE_SHELL_MARKER)) return null;
+  const m = /tools\.exec_command\(\{ cmd: ("(?:[^"\\]|\\.)*")/.exec(script);
+  if (!m) return null;
+  try {
+    const command = JSON.parse(m[1]);
+    return typeof command === "string" ? command : null;
+  } catch {
+    return null;
+  }
+}
+
+// A body the model already wrote as Code Mode JavaScript, in a fence named after
+// the tool; only those pass through unwrapped.
+const CODE_MODE_JAVASCRIPT = /\bawait\s+tools\.|\btools\.[A-Za-z_$][\w$]*\s*\(|^\s*\/\/\s*@exec:/m;
+
+function toCodeModeInput(body: string, mode: "always" | "auto"): string {
+  if (mode === "auto" && CODE_MODE_JAVASCRIPT.test(body)) return body;
+  return codeModeShellScript(body);
 }
 
 export interface FencedToolSpec {
@@ -230,11 +348,29 @@ export interface FencedToolSpec {
   bodyParam?: string;
   /** An (old → new) pair rendered as a SEARCH/REPLACE diff. */
   editPair?: { search: string; replace: string };
+  /** Codex Code Mode's `exec`, presented to the model as a shell: the body is a
+   *  shell command, wrapped into the JavaScript the tool takes (codeModeShellScript).
+   *  "always" for the ```bash/```powershell aliases; "auto" for a fence named after
+   *  the tool, where a body that is already JavaScript passes through. */
+  codeModeShell?: "always" | "auto";
+  /** Placeholder for the body in the <tools> template; defaults to bodyParam. */
+  bodyLabel?: string;
 }
 
 /** Derive how a single OpenAI tool maps onto the fenced shape. */
 export function deriveFencedSpec(tool: ToolDef): FencedToolSpec {
   const name = tool.function.name;
+  if (isCodeModeExecTool(tool)) {
+    return {
+      name,
+      description: CODE_MODE_SHELL_DESCRIPTION,
+      parameterTypes: { input: "string" },
+      headerParams: [],
+      bodyParam: "input",
+      bodyLabel: "command",
+      codeModeShell: "auto",
+    };
+  }
   const description = tool.function.description;
   const propsSchema = tool.function.parameters?.properties ?? {};
   const props = Object.keys(propsSchema);
@@ -280,9 +416,14 @@ export function buildSpecMap(tools: ToolDef[]): Map<string, FencedToolSpec> {
   // harness still receives a structured tool_call under its own tool's name.
   const shell = findShellTool(tools);
   if (shell) {
-    const shellSpec = m.get(shell.function.name)!;
+    const own = m.get(shell.function.name)!;
+    // A ```bash fence is a shell command by definition: Code Mode always wraps it.
+    const shellSpec: FencedToolSpec = own.codeModeShell ? { ...own, codeModeShell: "always" } : own;
+    // Claude Code's `PowerShell` tool takes the PowerShell fences its Git Bash can't run.
+    const pwsh = findPowerShellTool(tools);
+    const pwshSpec = pwsh && pwsh !== shell ? m.get(pwsh.function.name) : undefined;
     for (const lang of SHELL_LANGS) {
-      if (!m.has(lang)) m.set(lang, shellSpec);
+      if (!m.has(lang)) m.set(lang, pwshSpec && POWERSHELL_LANGS.has(lang) ? pwshSpec : shellSpec);
     }
   }
   return m;
@@ -296,6 +437,12 @@ function scalarToString(v: unknown): string {
 
 /** Render one concrete tool call (name + args object) as a fenced block. */
 export function renderFencedCall(spec: FencedToolSpec, args: Record<string, unknown>): string {
+  // Show a Code Mode call as the shell command the model wrote, not the wrapper.
+  const body = spec.bodyParam !== undefined ? args[spec.bodyParam] : undefined;
+  if (spec.codeModeShell && typeof body === "string") {
+    const command = unwrapCodeModeShellScript(body);
+    if (command !== null) args = { ...args, [spec.bodyParam!]: command };
+  }
   const lines: string[] = [];
   for (const h of spec.headerParams) {
     if (args[h] !== undefined) lines.push(`${h}: ${scalarToString(args[h])}`);
@@ -327,7 +474,7 @@ function renderFencedTemplate(spec: FencedToolSpec): string {
     lines.push(">>>>>>> REPLACE");
   } else if (spec.bodyParam !== undefined) {
     if (lines.length) lines.push("");
-    lines.push(`<${spec.bodyParam}>`);
+    lines.push(`<${spec.bodyLabel ?? spec.bodyParam}>`);
   }
   const header = spec.description ? `${spec.name} — ${spec.description}` : spec.name;
   return `${header}\n\`\`\`${spec.name}\n${lines.join("\n")}\n\`\`\``;
@@ -353,7 +500,7 @@ export function formatFencedToolDefinitions(tools: ToolDef[], variantOverride?: 
   // baseline framing plus a synthetic reply() tool (see tools.ts).
   const key = variant === "reply_tool" ? "baseline" : variant;
   const build = FRAMING_VARIANTS[key] ?? FRAMING_VARIANTS.baseline;
-  return build(tools) + hostPlatformNote(findShellTool(tools), undefined, findWriteTool(tools));
+  return build(tools) + hostPlatformNote(findShellTool(tools), undefined, findWriteTool(tools), findPowerShellTool(tools));
 }
 
 /** Which dialect the harness's shell tool actually speaks.
@@ -375,7 +522,13 @@ export function shellDialect(
   if (override === "bash" || override === "sh" || override === "posix") return "posix";
   if (override === "powershell" || override === "pwsh") return "powershell";
 
-  const claim = `${shell.function.name} ${shell.function.description ?? ""}`.toLowerCase();
+  // Claude Code's `Bash` says it "runs Git Bash (POSIX sh), not cmd.exe or
+  // PowerShell": it names PowerShell only to rule it out.
+  if (runsGitBash(shell)) return "posix";
+  // Codex Code Mode's description documents its JavaScript API, not the shell its
+  // nested `exec_command` runs, so only the name is read (and the host decides).
+  const description = isCodeModeExecTool(shell) ? "" : shell.function.description ?? "";
+  const claim = `${shell.function.name} ${description}`.toLowerCase();
   // PowerShell first: a tool described as "run a powershell command" may still be
   // *named* something generic like `shell`, and `sh` would match it by substring.
   if (/\b(powershell|pwsh|cmd\.exe)\b/.test(claim)) return "powershell";
@@ -396,11 +549,18 @@ export function shellDialect(
  *
  *  `platform` is injectable so the Windows branch is testable from a POSIX box —
  *  the whole point, since this repo had no Windows host to verify against.
- *  Returns "" off Windows, leaving the bench-tuned variants byte-for-byte unchanged. */
+ *  Returns "" off Windows, leaving the bench-tuned variants byte-for-byte unchanged.
+ *
+ *  A shell tool that says it runs Git Bash (Claude Code's `Bash`) reads as POSIX
+ *  (shellDialect) but gets no POSIX note: its own description already says Git
+ *  Bash, and the command-line cap below was measured on pi's tool, not on it. The
+ *  note then only points PowerShell commands at the harness's PowerShell tool, if
+ *  it has one. */
 export function hostPlatformNote(
   shell: ToolDef | undefined,
   platform: NodeJS.Platform = process.platform,
   writeTool?: ToolDef,
+  powerShellTool?: ToolDef,
 ): string {
   if (platform !== "win32" || !shell) return "";
 
@@ -414,6 +574,13 @@ export function hostPlatformNote(
   // the shell dialect rather than the fence routing as the cause. So read the
   // dialect off the tool the harness actually gave us, not off process.platform.
   if (shellDialect(shell, platform) === "posix") {
+    if (runsGitBash(shell)) {
+      return powerShellTool && powerShellTool !== shell
+        ? `
+
+HOST PLATFORM: Windows. The \`${shell.function.name}\` tool runs Git Bash (POSIX sh) and the \`${powerShellTool.function.name}\` tool runs PowerShell: put POSIX commands in a \`\`\`bash block and PowerShell commands in a \`\`\`powershell block.`
+        : "";
+    }
     // The Windows command line is capped near 8,190 characters and pi's shell
     // tool CUTS a longer command silently — measured model-free against pi with
     // a scripted tool call: a 12,070-char heredoc wrote 8,164 bytes, its trailing
@@ -447,6 +614,7 @@ HOST PLATFORM: Windows. The \`${shell.function.name}\` tool runs PowerShell on a
   \`:Replace(...)\` - which runs as nothing and can empty the file
 - inspect: \`Get-Content\` / \`Get-ChildItem\` / \`Select-String\`
 - paths use \`\\\` and may contain spaces — quote them.
+- write .NET types by their full dotted names, e.g. \`[System.Text.RegularExpressions.Regex]::Replace(...)\` or \`[System.String]::IsNullOrEmpty(...)\`, or use operators like \`-replace\` and \`-match\`: this chat deletes a one-word type name in square brackets when a colon follows it, even inside code.
 
 You are NOT in a Linux sandbox and have no \`/mnt/data\`. The working directory is a real Windows path; run \`Get-Location\` if you need to see it.`;
 }
@@ -541,17 +709,45 @@ export function currentFramingVariant(toneDefault?: string): string {
  *  its sandbox: under relay_batch it never went in (0 of 80 bench tasks and pi
  *  runs, GPT-6 Sol 25 of 100), under honest 3 of 40 (GPT-6 Sol 17 of 20; docs §29).
  *
+ *  `Gpt_5_6_Reasoning` (gpt-5.6-think-deeper) defaults to `relay_batch` (docs §58 F159).
+ *  It serves with the agent, and M365's own instructions there tell it file
+ *  generation is disabled; baseline's `<system>` block, which the model calls
+ *  "the user's embedded system", tells it to create files. Its chain of thought
+ *  names the conflict and resolves it either way, so file-producing turns gave up
+ *  ("Dosya oluşturma özelliğim devre dışı") at random. Real pi, PDF + .docx,
+ *  interleaved: runs with any give-up turn baseline 12/14, relay 0/14 (0 of 89
+ *  turns), p ≈ 10⁻⁵; a note explaining the restriction's scope fixed .docx but
+ *  not PDF (7/14). Relay asks for commands the user runs — the model still notices
+ *  the restriction but resolves it toward the harness. relay_batch keeps that and
+ *  costs what baseline does: bench 20/20 each, 2.30 turns per task vs relay's 2.85
+ *  (−19%, p = 7·10⁻⁴) and baseline's 2.15 (19/20; p = 0.42); the same PDF + .docx
+ *  pi runs 8/8 with no give-up, 3.4 calls per run vs relay's 5.6.
+ *
+ *  `Gpt_62_Sol_Reasoning`, `Gpt_62_Astra_Reasoning`, `Gpt_6_Astra_Reasoning` and
+ *  `Claude_Fable` default to `relay_batch` too, unbenched: every GPT-6.x sibling
+ *  benched best on it, and the harness runs used it — Codex on GPT-6.2 Sol 3/3,
+ *  Claude Code and Codex on Fable 3/3 each, over StreamHub (docs §45 F123).
+ *
+ *  `Claude_Auto` (`claude-auto`, Opus 5.5 by self-ID, over StreamHub) defaults to
+ *  `relay_batch`, Opus's own default: it runs agent-less, next to M365's code
+ *  interpreter, which the user-voice note tells it not to use. 10/10 on the
+ *  bench at 2.1 turns per task and 5/5 in real pi, with no sandbox turn in 37
+ *  (docs §62 F176).
+ *
  *  Every other tone keeps the bench-tuned `baseline` byte-for-byte. */
 export function defaultFramingForTone(tone?: string): string | undefined {
   if (tone === "Claude_Opus") return "relay_batch";
+  if (tone === "Claude_Auto") return "relay_batch";
   if (tone === "Claude_Sonnet") return "relay_batch";
   if (tone === "Claude_Sonnet_5") return SONNET_5_DEFAULT_FRAMING;
   if (tone === "Gpt_6_Reasoning") return "relay_batch";
   if (tone === "Gpt_6_Sol_Reasoning") return "relay_batch";
   if (tone === "Gpt_61_Sol_Reasoning") return "relay_batch";
+  if (tone === "Gpt_5_6_Reasoning") return "relay_batch";
   if (tone === "Gpt_62_Sol_Reasoning") return "relay_batch";
   if (tone === "Gpt_62_Astra_Reasoning") return "relay_batch";
   if (tone === "Gpt_6_Astra_Reasoning") return "relay_batch";
+  if (tone === "Claude_Fable") return "relay_batch";
   return undefined;
 }
 
@@ -637,7 +833,7 @@ export function questionContractNote(toolName: string): string {
  *  Only a note whose tool is actually offered is emitted — naming a tool the
  *  request doesn't carry is how a model starts answering "I can't use that". */
 function harnessNotes(tools: ToolDef[]): string {
-  const shell = findShellTool(tools);
+  const shell = findRecognizedShellTool(tools);
   const patch = tools.find((t) => PATCH_TOOL_NAME.test(t.function.name));
   const question = tools.find((t) => QUESTION_TOOL_NAME.test(t.function.name));
   const notes: string[] = [];
@@ -674,9 +870,35 @@ function harnessNotes(tools: ToolDef[]): string {
   return `\n\nHow my tools behave here:\n\n${notes.join("\n\n")}`;
 }
 
+/** `M365_NARRATE`: what the relays ask the model to say beside each block, as Codex's
+ *  own models do — `sentence` (one short sentence before it) or `comment` (a one-line `#`
+ *  comment opening it). The proxy passes either on as the reply's text (toolTurnNarration).
+ *  Unset, the relays ask for the block alone. */
+function narrationAsk(): "sentence" | "comment" | null {
+  const mode = process.env.M365_NARRATE?.trim().toLowerCase();
+  return mode === "sentence" || mode === "comment" ? mode : null;
+}
+
+/** The relays' request for a block: `what` names it ("a single ```bash block"), and
+ *  M365_NARRATE adds the sentence or comment to say beside it — only for a shell block
+ *  (`shell`), the one a comment can open. The sentence is asked for in the first
+ *  person: asked what it was "about to do", after a failed run the model told the
+ *  user to run the block in their own PowerShell window (3 of 3, §64 F183). */
+function blockRequest(what: string, shell: boolean): string {
+  const others = "(or one of the other tool blocks below)";
+  switch (shell ? narrationAsk() : null) {
+    case "sentence":
+      return `reply with one short sentence in the first person about your next step ("I'll …"), then ${what} ${others}`;
+    case "comment":
+      return `reply with just ${what} ${others}, opening it with a one-line # comment that says what it does`;
+    default:
+      return `reply with just ${what} ${others}`;
+  }
+}
+
 /** Shared `<tools>` definition block — identical across every framing variant so
  *  the experiment isolates the *framing*, not the tool schema rendering. */
-function toolsBlock(tools: ToolDef[]): string {
+export function toolsBlock(tools: ToolDef[]): string {
   const defs = tools.map((t) => renderFencedTemplate(deriveFencedSpec(t))).join("\n\n");
   return `<tools>\n${defs}\n</tools>${harnessNotes(tools)}`;
 }
@@ -1006,7 +1228,7 @@ ${toolsBlock(tools)}`;
     const lang = findShellTool(tools) ? "bash" : "<tool_name>";
     return `Before the task, a note on how we'll work: I'd like you to guide me through this from my terminal, one command at a time. Please don't use your own sandbox tools (${BUILT_IN_SANDBOX}) — that's a separate cloud machine (${SANDBOX_PATHS}) and my project isn't on it.
 
-Each time you want something run or looked at, reply with just the command in a single \`\`\`${lang} block (or one of the other tool blocks below). I'll run it in my project directory right away and paste the real output back to you as a <tool_response>. The files the task mentions are already there, so it's best to start by looking at them.
+Each time you want something run or looked at, ${blockRequest(`the command in a single \`\`\`${lang} block`, lang === "bash")}. I'll run it in my project directory right away and paste the real output back to you as a <tool_response>. The files the task mentions are already there, so it's best to start by looking at them.
 
 IMPORTANT: Stay in execution mode until the task is complete or genuinely blocked. After every <tool_response>, either (a) issue the next command/tool call needed to make progress, (b) make the requested edit, (c) verify the result, or (d) explain the specific blocker. Do not stop to give recommendations, summaries, analysis, status updates, or implementation plans when further terminal actions are still possible. Do not switch into advisory mode mid-task.
 
@@ -1028,7 +1250,7 @@ ${toolsBlock(tools)}`;
     if (!findShellTool(tools)) return FRAMING_VARIANTS.relay(tools);
     return `Before the task, a note on how we'll work: I'd like you to guide me through this from my terminal. Please don't use your own sandbox tools (${BUILT_IN_SANDBOX}) — that's a separate cloud machine (${SANDBOX_PATHS}) and my project isn't on it.
 
-Each time you want something run, reply with just a single \`\`\`bash block (or one of the other tool blocks below). I'll run it in my project directory right away and paste the real output back to you as a <tool_response>. Each round trip takes me a while, so put as much as you can into one block: a script can look at the files, make the change and check the result all at once. The files the task mentions are already there.
+Each time you want something run, ${blockRequest("a single ```bash block", true)}. I'll run it in my project directory right away and paste the real output back to you as a <tool_response>. Each round trip takes me a while, so put as much as you can into one block: a script can look at the files, make the change and check the result all at once. The files the task mentions are already there.
 
 IMPORTANT: Stay in execution mode until the task is complete or genuinely blocked. After every <tool_response>, continue the loop autonomously. If more inspection, editing, testing, verification, or data gathering is possible, perform the next step instead of stopping to discuss findings. Do not replace execution with advice, recommendations, summaries, or plans while actionable work remains. Only stop when the task is finished, a required decision is needed, or there is a concrete blocker.
 
@@ -1043,33 +1265,105 @@ export const FRAMING_VARIANT_NAMES = Object.keys(FRAMING_VARIANTS);
 
 // --- Parsing -----------------------------------------------------------------
 
-// Info-string of a fence that can be a tool call. Dots and hyphens are allowed so
-// namespaced runtime tool names (```container.exec) can be recognised and routed;
-// an info-string that resolves to no spec is left in prose by
-// parseFencedToolCalls, so widening this costs nothing.
-const FENCE_OPEN = /^[ \t]*```([A-Za-z0-9_.-]*)[ \t]*$/;
-const FENCE_CLOSE = /^[ \t]*```[ \t]*$/;
-// The looser shapes the pre-scanner regex also took, and the model does emit:
-// prose then an opener on one line ("Running it: ```bash"), and a closer glued
-// to the last line of the body ("ls -la```"). Only honoured at the outermost
-// level, where they can't be mistaken for nesting.
+
+// A fence line, as CommonMark has it plus what the models write: any
+// indentation, a run of 3+ backticks or tildes, then the info string. Its first
+// word names the tool — dots and hyphens allowed, so a leaked runtime tool
+// (```container.exec) is recognised and routed — and anything after it
+// (`title="x"`) is ignored. A backtick fence's info string can't hold a
+// backtick: "```bash ls -la```" is inline code, not a fence. An info word that
+// resolves to no spec is left in prose by parseFencedToolCalls.
+const FENCE_LINE = /^([ \t]*)(`{3,}|~{3,})[ \t]*(.*?)[ \t]*$/;
+// Two shapes the models write that aren't CommonMark, taken at the outermost
+// level only, where they can't be mistaken for nesting: prose then an opener on
+// one line ("Running it: ```bash"), and a closer glued to the last line of the
+// body ("ls -la```").
 // A mid-line opener must start like a real language/tool name. Without that,
 // prose ending in a literal sequence such as "sin cierre ```." opened a fence
 // called `.`, and the real ```bash block after it became nested and vanished
 // from tool parsing.
-const FENCE_OPEN_MIDLINE = /```([A-Za-z0-9_][A-Za-z0-9_.-]*)[ \t]*$/;
-const FENCE_CLOSE_GLUED = /\S```[ \t]*$/;
-// Inside a patch, Markdown fences appear as added/deleted lines: `+```sh`
-// opens one and ``+``` `` / ``+```` `` closes it. The latter also matches the
-// glued-close shape above, but it belongs to the patch body rather than to the
-// outer ```patch fence.
-const DIFF_MARKED_FENCE = /^[+-]```[ \t]*$/;
+const FENCE_OPEN_MIDLINE = /(`{3,})([A-Za-z0-9_][A-Za-z0-9_.-]*)[ \t]*$/;
+const FENCE_CLOSE_GLUED = /[^`\s](`{3,})[ \t]*$/;
+// And a closer with the next sentence glued on: "```Raporu hazırlayabilmem için
+// önce…" (3 of 1,153 whole logged replies, every one a call that was dropped;
+// docs §51 F152).
+// It reads as an opener, so it is taken only when what follows the backticks
+// reads as prose — three or more words, no attribute syntax — never as
+// "```python title=x".
+const looksLikeProse = (after: string): boolean => after.trim().split(/\s+/).length >= 3 && !/[={]/.test(after);
+const FENCE_RUN_THEN_TEXT = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
+
+/** Whether a body leaves a shell heredoc open: a `<<EOF`, `<<'EOF'` or `<<-EOF`
+ *  whose delimiter line never comes. The shell would read on to the end, so a
+ *  fallback closer inside it ("```Then run the following commands") is the
+ *  heredoc's text cut short, not the end of the call. Errs toward "open" (a
+ *  `<<` in a quoted string counts too): that only costs asking again. */
+function openHeredoc(body: string): boolean {
+  const pending: Array<{ delim: string; tabs: boolean }> = [];
+  for (const raw of body.split("\n")) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (pending.length) {
+      if ((pending[0].tabs ? line.replace(/^\t+/, "") : line) === pending[0].delim) pending.shift();
+      continue;
+    }
+    for (const m of line.matchAll(/<<(-?)[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/g)) {
+      if (m.index > 0 && line[m.index - 1] === "<") continue; // `<<<` is a here-string
+      pending.push({ delim: m[3], tabs: m[1] === "-" });
+    }
+  }
+  return pending.length > 0;
+}
+
+interface FenceLine {
+  indent: number;
+  char: string;
+  len: number;
+  info: string;
+  /** No info string: a closing line, or an info-less opener at the top level. */
+  bare: boolean;
+}
+
+function fenceLine(line: string): FenceLine | null {
+  const m = FENCE_LINE.exec(line);
+  if (!m) return null;
+  const [, indent, run, after] = m;
+  if (run[0] === "`" && after.includes("`")) return null;
+  return { indent: indent.length, char: run[0], len: run.length, info: after.split(/[ \t]/)[0], bare: after === "" };
+}
+
+/** Scans after which a longer opener no longer nests (scanFences). A scan can
+ *  push a longer opener that the scan before read as body: without a limit, a
+ *  reply took one scan per repeat of a 6-line unit of tilde and backtick fences
+ *  (1,000 repeats took 1.6 s to parse, and 3,000 at times exceeded the call
+ *  stack). No real reply took a second scan (§67 F189). */
+const MAX_RESCANS = 8;
+
+interface OpenFence extends FenceLine {
+  start: number;
+  bodyStart: number;
+}
 
 interface FenceBlock {
   info: string;
   inner: string;
   start: number;
   end: number;
+}
+
+interface FenceScan {
+  blocks: FenceBlock[];
+  /** A top-level fence still open when the text ends, with everything after its opening line. */
+  unclosed: {
+    info: string;
+    start: number;
+    inner: string;
+    /** Its opening run (```, ~~~~), for naming it. */
+    fence: string;
+    /** The outermost fence still open inside it that names a tool, with its own body. */
+    nested: { info: string; start: number; inner: string } | null;
+    /** The info word of the first line in its body that opens a tool fence. */
+    toolInside: string | null;
+  } | null;
 }
 
 /** Top-level fenced blocks, with nesting counted.
@@ -1083,53 +1377,151 @@ interface FenceBlock {
  *  examples parsed as 2 executable bash calls — illustration run as a command;
  *  an `rm -rf` in a code sample would have run.
  *
- *  So: an opener WITH an info-string inside an open fence nests; a bare ```
- *  line closes the innermost; only depth-0 blocks are returned. Inner fences
- *  stay part of their parent's body, which also lets a write_file carry a body
- *  containing balanced fences — the limitation noted at the top of this file.
- *  An unterminated fence at end of text is dropped, as the regex did. */
-function scanFences(text: string): FenceBlock[] {
+ *  So: inside an open fence, an opener with an info string, the same
+ *  character, and at least the length of the innermost open fence nests; a
+ *  bare line of the same character, at least as long, closes the innermost
+ *  (CommonMark's rule, so a ````bash block keeps its ``` lines and ```` closes
+ *  it); any other fence line is body. A longer opener nests too, so a block
+ *  holding a longer one (a ```python block with a ````python example in it, a
+ *  ```write body with a ````markdown block) ends at its own closer. Read the
+ *  CommonMark way, the inner closer ended the outer block, and the outer's
+ *  own ``` then opened a block that held the tool fence after it (#139),
+ *  ran a document's example as a call, or cut a write short. A longer opener
+ *  whose closer never comes is read as body after all, as CommonMark reads it
+ *  (`asBody`: a heredoc that appends a lone ````markdown or ````bash line).
+ *  Not one that names a tool inside a block that isn't one (the call after a
+ *  ```python block never closed, #139), nor one whose run inside a tool block
+ *  holds a closer and an opener: ``````write_file is a closer glued to the
+ *  next call's opener. After MAX_RESCANS such scans a longer opener no longer
+ *  nests (main's rule): a scan can push an opener that the scan before read
+ *  as body, and without a limit a reply took a scan per repeated unit.
+ *  Only depth-0 blocks are returned, their body without the opener's
+ *  indentation (a block in a list item). Inner fences stay part of their
+ *  parent's body, which also lets a write_file carry a body containing
+ *  balanced fences — the limitation noted at the top of this file.
+ *
+ *  A glued closer ("ls -la```"), or one with prose glued after it ("```Raporu
+ *  hazırlayabilmem için…"), ends a block only when nothing else does by the
+ *  end of the text, so a body line that merely ends in ``` (a README showing
+ *  inline code) doesn't cut a write short — and never inside an open heredoc,
+ *  where it is the heredoc's text in a truncated reply. A line whose text after
+ *  the backticks reads as prose ("```Here is the plan for you") doesn't open a
+ *  block unless its first word names a tool (`isTool`): taken as an opener, it
+ *  swallowed the real tool block after it. A block still open at the end is
+ *  returned as `unclosed`, with the tool fence still open inside it (`nested`)
+ *  and the first tool fence opened anywhere in its body (`toolInside`): a
+ *  native-call closer may end it or its nested tool fence (unclosedToolCall),
+ *  and otherwise unreadableToolFence reports it. */
+function scanFences(text: string, isTool: (info: string) => boolean, from = 0, asBody: ReadonlySet<number> = new Set(), rescans = 0): FenceScan {
   const blocks: FenceBlock[] = [];
-  let depth = 0;
-  let open: { info: string; start: number; bodyStart: number } | null = null;
-  let offset = 0;
-  for (const raw of text.split("\n")) {
+  const stack: OpenFence[] = [];
+  let open: { info: string; start: number; bodyStart: number; indent: number } | null = null;
+  let toolInside: string | null = null;
+  // Where a glued closer, or a closer with prose glued on, could end the open
+  // top-level block if nothing else does: the first such line.
+  let glued: { bodyEnd: number; end: number; next: number } | null = null;
+  const body = (start: number, end: number, indent: number): string => {
+    let inner = text.slice(start, Math.max(start, end));
+    if (inner.endsWith("\r")) inner = inner.slice(0, -1);
+    if (!indent) return inner;
+    const dent = new RegExp(`^[ \\t]{0,${indent}}`);
+    return inner.split("\n").map((l) => l.replace(dent, "")).join("\n");
+  };
+  let offset = from;
+  for (const raw of text.slice(from).split("\n")) {
     const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
     const lineEnd = offset + raw.length;
-    const opener = FENCE_OPEN.exec(line)?.[1];
-    if (depth === 0) {
-      const midline = opener ? null : FENCE_OPEN_MIDLINE.exec(line);
-      if (opener || midline) {
-        open = { info: opener || midline![1], start: offset + (midline?.index ?? 0), bodyStart: lineEnd + 1 };
-        depth = 1;
+    const f = fenceLine(line);
+    if (!open) {
+      const prose = f && !f.bare && !isTool(f.info) && looksLikeProse(line.slice(f.indent + f.len));
+      const mid = f ? null : FENCE_OPEN_MIDLINE.exec(line);
+      if (f && !prose) {
+        open = { info: f.info, start: offset, bodyStart: lineEnd + 1, indent: f.indent };
+        stack.push({ ...f, start: offset, bodyStart: lineEnd + 1 });
+      } else if (mid) {
+        open = { info: mid[2], start: offset + mid.index, bodyStart: lineEnd + 1, indent: 0 };
+        stack.push({ indent: 0, char: "`", len: mid[1].length, info: mid[2], bare: false, start: open.start, bodyStart: open.bodyStart });
       }
-    } else if (FENCE_CLOSE.test(line)) {
-      if (--depth === 0 && open) {
-        let inner = text.slice(open.bodyStart, Math.max(open.bodyStart, offset - 1));
-        if (inner.endsWith("\r")) inner = inner.slice(0, -1);
-        blocks.push({ info: open.info, inner, start: open.start, end: lineEnd });
-        open = null;
+    } else {
+      const top = stack[stack.length - 1];
+      if (f && f.char === top.char && f.bare && f.len >= top.len) {
+        stack.pop();
+        if (stack.length === 0) {
+          blocks.push({ info: open.info, inner: body(open.bodyStart, offset - 1, open.indent), start: open.start, end: lineEnd });
+          open = null;
+          glued = null;
+          toolInside = null;
+        }
+      } else {
+        // The fallback closers, at the outermost level. The prose one is checked
+        // apart from fenceLine: its sentence may hold inline code ("`data.csv`"),
+        // which makes the line no fence line at all.
+        if (stack.length === 1 && !glued) {
+          const t = FENCE_RUN_THEN_TEXT.exec(line);
+          const g = top.char === "`" ? FENCE_CLOSE_GLUED.exec(line) : null;
+          if (t && t[2][0] === top.char && t[2].length === top.len && looksLikeProse(t[3])) {
+            const runEnd = offset + t[1].length + t[2].length;
+            glued = { bodyEnd: offset - 1, end: runEnd, next: runEnd };
+          } else if (g && g[1].length >= top.len) {
+            glued = { bodyEnd: offset + line.trimEnd().length - g[1].length, end: lineEnd, next: lineEnd + 1 };
+          }
+        }
+        if (f && !f.bare && isTool(f.info)) toolInside ??= f.info;
+        const nests = f && (f.len === top.len || (f.len > top.len && rescans < MAX_RESCANS));
+        if (f && f.char === top.char && !f.bare && nests && !asBody.has(offset)) stack.push({ ...f, start: offset, bodyStart: lineEnd + 1 });
       }
-    } else if (opener) {
-      depth++;
-    } else if (
-      depth === 1 &&
-      open &&
-      FENCE_CLOSE_GLUED.test(line) &&
-      !DIFF_MARKED_FENCE.test(line)
-    ) {
-      const inner = text.slice(open.bodyStart, offset + line.trimEnd().length - 3);
-      blocks.push({ info: open.info, inner, start: open.start, end: lineEnd });
-      open = null;
-      depth = 0;
     }
     offset = lineEnd + 1;
   }
-  return blocks;
+  // A longer opener nests only when its closer comes. When the text ends with
+  // openers still open, scan again with each one that is longer than the fence it
+  // stays inside read as body, as CommonMark reads it. All of them in one scan:
+  // one per scan, a reply that repeats such a line took a scan per line. A tool
+  // opener stays open inside a block that isn't a tool (the call after a block
+  // never closed, #139), and inside a tool block when its run holds a closer and
+  // an opener (``````write_file is a closer glued to the next call's opener).
+  // Each scan adds a line that later scans don't push, so this ends. A scan can
+  // also push an opener that the scan before read as body, so after MAX_RESCANS
+  // scans a longer opener no longer nests (main's rule): MAX_RESCANS + 1 at most.
+  const unmatched: number[] = [];
+  let outer = stack[0];
+  for (const s of stack.slice(1)) {
+    const call = isTool(s.info) && (!isTool(outer.info) || s.len >= outer.len + 3);
+    if (s.len > outer.len && !call) unmatched.push(s.start);
+    else outer = s;
+  }
+  if (unmatched.length > 0) return scanFences(text, isTool, from, new Set([...asBody, ...unmatched]), rescans + 1);
+  if (open && glued && !openHeredoc(text.slice(open.bodyStart, Math.max(open.bodyStart, glued.bodyEnd)))) {
+    blocks.push({ info: open.info, inner: body(open.bodyStart, glued.bodyEnd, open.indent), start: open.start, end: glued.end });
+    const rest = scanFences(text, isTool, glued.next, asBody, rescans);
+    return { blocks: [...blocks, ...rest.blocks], unclosed: rest.unclosed };
+  }
+  if (!open) return { blocks, unclosed: null };
+  const nested = stack.slice(1).find((s) => isTool(s.info));
+  return {
+    blocks,
+    unclosed: {
+      info: open.info,
+      start: open.start,
+      inner: body(open.bodyStart, text.length, open.indent),
+      fence: stack[0].char.repeat(stack[0].len),
+      nested: nested ? { info: nested.info, start: nested.start, inner: body(nested.bodyStart, text.length, nested.indent) } : null,
+      toolInside,
+    },
+  };
 }
 
-// A fence opening with a tool-like info-string, for findUnclosedToolFence.
-const FENCE_OPEN_REGEX = /```([A-Za-z0-9_.-]+)[ \t]*\r?\n/g;
+/** The spec a fence's info word names: exact, else the one name that matches it
+ *  ignoring case (```Bash, ```PowerShell). */
+function resolveSpec(specs: Map<string, FencedToolSpec>, info: string): FencedToolSpec | undefined {
+  if (!info) return undefined;
+  const exact = specs.get(info);
+  if (exact) return exact;
+  const lower = info.toLowerCase();
+  const hits = new Set([...specs].filter(([k]) => k.toLowerCase() === lower).map(([, v]) => v));
+  return hits.size === 1 ? [...hits][0] : undefined;
+}
+
 const SEARCH_REPLACE_REGEX =
   /<{5,}\s*SEARCH\s*\r?\n([\s\S]*?)\r?\n={5,}\s*\r?\n([\s\S]*?)\r?\n>{5,}\s*REPLACE/;
 
@@ -1148,64 +1540,55 @@ const SEARCH_REPLACE_REGEX =
 // fence already had.
 const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const NATIVE_TRAILER_LINE = String.raw`(?:<\/?(?:invoke|function_calls|parameter)\b[^\r\n]*|[^\p{L}\p{N}\r\n]{0,3})`;
-function nativeCloserRegex(name: string): RegExp {
-  return new RegExp(
-    String.raw`(?:\r?\n<\/?parameter\b[^\r\n]*)*\r?\n<\/(?:invoke|function_calls|parameter|${escapeRegExp(name)})>[ \t]*(?:\r?\n${NATIVE_TRAILER_LINE})*\s*$`,
-    "u",
-  );
-}
-
-// The closer can also come glued to the end of the last line, with no newline
-// before it: `…index.html</bash>`, `… | sort -u</parameter>` (2 of 364
-// fences in the frame dumps, Sonnet 5.5 among them). Left in, it is the
-// command's last word, and bash reads `</bash>` as a redirect: a syntax error.
-// A line that also opens the same tag is a file's own markup
-// (`<parameter>x</parameter>`), so it is kept.
-function gluedNativeCloserRegex(name: string): RegExp {
-  return new RegExp(
-    String.raw`(?<=\S)[ \t]*<\/(invoke|function_calls|parameter|${escapeRegExp(name)})>[ \t]*(?:\r?\n${NATIVE_TRAILER_LINE})*\s*$`,
-    "u",
-  );
+function closerRegex(prefix: string, name: string, info?: string): RegExp {
+  const names = [...new Set(["invoke", "function_calls", "parameter", name, ...(info ? [info] : [])])]
+    .map(escapeRegExp)
+    .join("|");
+  return new RegExp(String.raw`${prefix}<\/(${names})>[ \t]*(?:\r?\n${NATIVE_TRAILER_LINE})*\s*$`, "iu");
 }
 
 /** The fence body without a trailing native-call closer line, or null if it has none. */
-function stripNativeCloser(inner: string, name: string): string | null {
-  const m = nativeCloserRegex(name).exec(inner);
+// Accepts both `</invoke>` / `</parameter>` on its own line and a glued closer
+// (`…index.html</bash>`, `… | sort -u</parameter>`) at the end of the last line
+// unless the same line also opens the tag.
+function stripNativeCloser(inner: string, name: string, info?: string): string | null {
+  const m = closerRegex(String.raw`(?:\r?\n<\/?parameter\b[^\r\n]*)*\r?\n`, name, info).exec(inner);
   const rest = m ? inner.slice(0, m.index) : inner;
-  // A glued closer can also come before closer lines (`…</parameter>` then `</invoke>`).
-  const g = gluedNativeCloserRegex(name).exec(rest);
+  const g = closerRegex(String.raw`(?<=\S)[ \t]*`, name, info).exec(rest);
   if (g) {
     const line = rest.slice(rest.lastIndexOf("\n", g.index) + 1, g.index);
-    if (!new RegExp(String.raw`<${escapeRegExp(g[1])}\b`).test(line)) return rest.slice(0, g.index);
+    if (!new RegExp(String.raw`<${escapeRegExp(g[1])}\b`, "i").test(line)) return rest.slice(0, g.index);
   }
   return m ? rest : null;
 }
 
-/** A tool fence that is never closed with ``` but ends in a native-call closer
- *  (see nativeCloserRegex). Only the last fence opening in the text, with no
- *  ``` after it, can be one. */
-function findUnclosedToolFence(
-  text: string,
+/** The fence left open at the end of the text, as a tool call, when it names a
+ *  tool and ends in a native-call closer instead of ``` (see closerRegex): the
+ *  top-level fence, or else the outermost tool fence open inside it. That is a
+ *  call written after a block the model never closed: ```python, its code,
+ *  then ```bash meant as "close and open", the command and `</invoke>` (#139).
+ *  Without that end marker it may be a truncated reply, and
+ *  unreadableToolFence reports it. */
+function unclosedToolCall(
+  scan: FenceScan,
   specs: Map<string, FencedToolSpec>,
+  textLength: number,
 ): { start: number; end: number; spec: FencedToolSpec; inner: string } | null {
-  let last: RegExpExecArray | null = null;
-  const re = new RegExp(FENCE_OPEN_REGEX.source, "g");
-  for (let m = re.exec(text); m !== null; m = re.exec(text)) last = m;
-  if (!last) return null;
-  const spec = specs.get(last[1]);
-  if (!spec) return null;
-  const bodyStart = last.index + last[0].length;
-  const tail = text.slice(bodyStart);
-  if (tail.includes("```")) return null; // closed: scanFences' case
-  const inner = stripNativeCloser(tail, last[1]);
+  const u = scan.unclosed;
+  if (!u) return null;
+  const top = resolveSpec(specs, u.info);
+  const fence = top ? u : u.nested;
+  const spec = top ?? (fence && resolveSpec(specs, fence.info));
+  if (!fence || !spec) return null;
+  const inner = stripNativeCloser(fence.inner, spec.name, fence.info);
   // A patch is recoverable from its own unambiguous opening marker: models
   // finish the body and omit `*** End Patch`, the closing fence, or both. Every
   // other tool still needs a real closer, because a truncated command or file
   // body may be dangerously incomplete. parseFencedInner restores the marker.
-  if (inner === null && !(PATCH_TOOL_NAME.test(spec.name) && hasPatchBeginning(tail))) {
+  if (inner === null && !(PATCH_TOOL_NAME.test(spec.name) && hasPatchBeginning(fence.inner))) {
     return null; // no end marker: maybe a truncated reply
   }
-  return { start: last.index, end: text.length, spec, inner: inner ?? tail };
+  return { start: fence.start, end: textLength, spec, inner: inner ?? fence.inner };
 }
 
 function makeCall(name: string, args: Record<string, unknown>): ParsedToolCall {
@@ -1555,7 +1938,7 @@ function parseFencedInner(spec: FencedToolSpec, inner: string): Record<string, u
         : value !== null && typeof value === "object" && !Array.isArray(value);
       args[key] = matchesType ? value : rest;
     } else {
-      args[key] = rest;
+      args[key] = spec.codeModeShell ? toCodeModeInput(rest, spec.codeModeShell) : rest;
     }
   }
 
@@ -1597,7 +1980,11 @@ interface ToolFence {
 }
 
 function argTokens(args: Record<string, unknown>): Set<string> {
-  const text = Object.values(args).map((v) => (typeof v === "string" ? v : JSON.stringify(v))).join(" ");
+  // A Code Mode call's input is the proxy's wrapper around the command; compared
+  // as is, its boilerplate would make any two commands look like one restated.
+  const text = Object.values(args)
+    .map((v) => (typeof v === "string" ? unwrapCodeModeShellScript(v) ?? v : JSON.stringify(v)))
+    .join(" ");
   return new Set(text.split(/\s+/).filter(Boolean));
 }
 
@@ -1631,7 +2018,6 @@ function restates(
 
 /** The closed tool fences in `text`, in order, a restated call replacing the
  *  one it corrects (its span then covers both copies and the gap). */
-
 function parseApplyPatchHeredoc(inner: string): Record<string, unknown> | null {
   const m = inner.match(/^apply_patch\s+<<['"]?PATCH['"]?\s*\n([\s\S]*?)\nPATCH\s*$/);
   if (!m) return null;
@@ -1640,14 +2026,17 @@ function parseApplyPatchHeredoc(inner: string): Record<string, unknown> | null {
   return { patch };
 }
 
-
-function toolFences(text: string, specs: Map<string, FencedToolSpec>): ToolFence[] {
+function toolFences(
+  text: string,
+  specs: Map<string, FencedToolSpec>,
+  scan = scanFences(text, (info) => resolveSpec(specs, info) !== undefined),
+): ToolFence[] {
   const fences: ToolFence[] = [];
-  for (const block of scanFences(text)) {
-    const spec = specs.get(block.info);
+  for (const block of scan.blocks) {
+    const spec = resolveSpec(specs, block.info);
     if (!spec) continue; // ```python illustration etc. — not a tool, leave in prose
-    const stripped = stripNativeCloser(block.inner, block.info);
-    let args = parseFencedInner(spec, stripped ?? block.inner);
+    const stripped = stripNativeCloser(block.inner, spec.name, block.info);
+    const args = parseFencedInner(spec, stripped ?? block.inner);
     if (!args && spec.name === "bash") {
       const patchArgs = parseApplyPatchHeredoc((stripped ?? block.inner).trim());
       if (patchArgs && specs.has("apply_patch")) {
@@ -1684,14 +2073,15 @@ export function parseFencedToolCalls(
 ): FencedParseResult {
   const calls: ParsedToolCall[] = [];
   let leftover = text;
+  const scan = scanFences(text, (info) => resolveSpec(specs, info) !== undefined);
 
-  for (const fence of toolFences(text, specs)) {
+  for (const fence of toolFences(text, specs, scan)) {
     calls.push(makeCall(fence.name, fence.args));
     leftover = leftover.replace(text.slice(fence.start, fence.end), "");
   }
 
   if (calls.length === 0) {
-    const open = findUnclosedToolFence(text, specs);
+    const open = unclosedToolCall(scan, specs, text.length);
     const args = open && parseFencedInner(open.spec, open.inner);
     if (open && args) {
       calls.push(makeCall(open.spec.name, args));
@@ -1710,9 +2100,53 @@ export function findFirstToolFence(
   text: string,
   specs: Map<string, FencedToolSpec>,
 ): { start: number; end: number } | null {
-  const first = toolFences(text, specs)[0];
+  const scan = scanFences(text, (info) => resolveSpec(specs, info) !== undefined);
+  const first = toolFences(text, specs, scan)[0];
   if (first) return { start: first.start, end: first.end };
-  const open = findUnclosedToolFence(text, specs);
+  const open = unclosedToolCall(scan, specs, text.length);
   if (open && parseFencedInner(open.spec, open.inner)) return { start: open.start, end: open.end };
   return null;
+}
+
+/** Why a reply that tried to call a tool produced no call — or null when a call
+ *  parses, or nothing in it was a tool call.
+ *
+ *  A dropped call is the worst failure here: the reply goes to the client as
+ *  prose, the harness ends the turn, and the model reads the silence as having
+ *  no tools. parseFencedToolCalls takes every shape it can read without
+ *  guessing; this names the ones it can't, so the caller can ask the model to
+ *  send the call again instead: a tool fence never closed (a reply that stopped
+ *  mid-call, or a closer with text after it), an edit fence without its
+ *  SEARCH/REPLACE markers, a tool fence inside another block that never
+ *  closed (#139: ```python, then ```bash meant as "close and open", the
+ *  command and ```), and a reply that is nothing but a one-line fence
+ *  ("```bash ls -la```" — inline code anywhere else). A tool fence inside a
+ *  block that did close is an example in a document, and stays prose; so is
+ *  one inside a ```markdown document that never closed, whose fences are its
+ *  examples (asked about, the client got the answer to that, not the
+ *  document). */
+export function unreadableToolFence(
+  text: string,
+  specs: Map<string, FencedToolSpec>,
+): { name: string; reason: string } | null {
+  const scan = scanFences(text, (info) => resolveSpec(specs, info) !== undefined);
+  let found: { name: string; reason: string } | null = null;
+  for (const block of scan.blocks) {
+    const spec = resolveSpec(specs, block.info);
+    if (!spec) continue;
+    const stripped = stripNativeCloser(block.inner, spec.name, block.info);
+    if (parseFencedInner(spec, stripped ?? block.inner)) return null;
+    found ??= { name: block.info, reason: spec.editPair ? "its SEARCH/REPLACE markers are missing" : "it could not be read" };
+  }
+  const open = unclosedToolCall(scan, specs, text.length);
+  if (open && parseFencedInner(open.spec, open.inner)) return null;
+  const u = scan.unclosed;
+  if (u && resolveSpec(specs, u.info)) {
+    found ??= { name: u.info, reason: "its closing ``` never came on a line of its own" };
+  } else if (u?.toolInside && !/^(?:markdown|md)$/i.test(u.info)) {
+    found ??= { name: u.toolInside, reason: `it was inside a ${u.fence}${u.info} block that was never closed` };
+  }
+  const oneLine = /^`{3,}([A-Za-z0-9_.-]+)[ \t]+[^`\n]+?`{3,}$/.exec(text.trim());
+  if (oneLine && resolveSpec(specs, oneLine[1])) found ??= { name: oneLine[1], reason: "it was written on one line" };
+  return found;
 }

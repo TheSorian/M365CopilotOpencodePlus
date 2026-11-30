@@ -1,4 +1,5 @@
 import { getToken } from "./auth.js";
+import { CachePersistenceError } from "./storage.js";
 import { getOrCreateAgent } from "./agent.js";
 import { CopilotSession } from "./session.js";
 import { uploadImage, type ImageAnnotation } from "./image-input.js";
@@ -8,6 +9,20 @@ import { awaitTurnBudget } from "./turn-budget.js";
 import type { CopilotStream } from "./copilot.js";
 
 const log = createLogger("model");
+
+function reconnectDelay(signal?: AbortSignal): Promise<void> {
+  const raw = process.env.M365_RECONNECT_DELAY_MS;
+  const value = raw === undefined || raw.trim() === "" ? NaN : Number(raw);
+  const ms = Number.isFinite(value) && value >= 0 && value <= 2_147_483_647 ? value : 5000;
+  if (signal?.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
+  if (ms === 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const done = () => { signal?.removeEventListener("abort", abort); resolve(); };
+    const timer = setTimeout(done, ms);
+    const abort = () => { clearTimeout(timer); signal?.removeEventListener("abort", abort); reject(new DOMException("Aborted", "AbortError")); };
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}
 
 export interface ModelSessionOptions {
   /** Pre-resolved auth token. If not provided, getToken() is called. */
@@ -21,12 +36,41 @@ export interface ModelSessionOptions {
   temporaryChat?: boolean;
 }
 
-/** Per-turn settings a backend may use; Chat uses onReasoning. */
+/** Per-turn settings; a backend uses the ones it has. */
 export interface TurnOptions {
-  /** The request's `reasoning_effort` (the agent runtime's; Chat has none). */
+  /** The request's `reasoning_effort` (the agent runtime's `reasoningEffort`). Chat has no such setting. */
   reasoningEffort?: string;
-  /** Called with each piece of the model's chain of thought as it arrives (Chat). */
+  /** Called with each piece of the model's chain of thought as it arrives (Chat), and on the agent
+   *  runtime (Cowork, Code) with a line for each tool call its agent starts. */
   onReasoning?: (delta: string) => void;
+}
+
+/**
+ * One conversation, driven a turn at a time: ModelSession on Chat, AetherSession
+ * on the agent runtime (Cowork, Code). The proxy's handler works through this.
+ */
+export interface TurnSession {
+  readonly sessionId: string;
+  /** The current upstream conversation. */
+  readonly conversationId: string;
+  /** Turns sent in it; 0 means the next turn opens it. */
+  readonly turnCount: number;
+  run(
+    text: string,
+    model?: string,
+    signal?: AbortSignal,
+    useAgent?: boolean,
+    images?: string[],
+    waitForBudget?: () => Promise<{ waitedMs: number }>,
+    turn?: TurnOptions,
+  ): Promise<CopilotStream>;
+  /** Continue in a fresh upstream conversation. */
+  newConversation(): void;
+  /** Re-resolve the tool agent; true when it changed (Chat only). */
+  refreshAgent(): Promise<boolean>;
+  reset(): void;
+  /** The pool drops this conversation for good. */
+  close?(): void;
 }
 
 /**
@@ -38,7 +82,7 @@ export interface TurnOptions {
  * reconnections so M365 finds the existing server-side conversation
  * instead of creating a new one.
  */
-export class ModelSession {
+export class ModelSession implements TurnSession {
   private resolveToken: () => Promise<string>;
   private useAgent: boolean;
   private temporaryChat: boolean;
@@ -107,6 +151,8 @@ export class ModelSession {
    * turn (M365_AVOID_THROTTLING; awaitTurnBudget). The caller waits before it
    * calls run(); run() waits again before the reconnect's turn. It throws
    * TurnBudgetHold rather than wait too long.
+   *
+   * `turn.onReasoning` receives the model's chain of thought as it streams.
    */
   async run(
     text: string,
@@ -128,6 +174,7 @@ export class ModelSession {
       try {
         annotations.push(isImage ? await uploadImage(token, this.conversationId, url) : await uploadFile(url));
       } catch (err: any) {
+        if (err instanceof CachePersistenceError) throw err;
         const what = isImage ? "image" : "file";
         log.info(`${isImage ? "Image" : "File"} upload failed: ${err.message}`);
         text += `
@@ -143,7 +190,8 @@ export class ModelSession {
         this.cachedAgentId = await getOrCreateAgent();
         if (this.cachedAgentId) log.info(`Using agent: ${this.cachedAgentId}`);
         else log.info("No agent available");
-      } catch {
+      } catch (error) {
+        if (error instanceof CachePersistenceError) throw error;
         this.cachedAgentId = null;
       }
     }
@@ -171,11 +219,16 @@ export class ModelSession {
     } catch (err: any) {
       // Session might be stale — reconnect with same IDs
       log.info("Session error, reconnecting:", err.message);
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      if (/EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENETUNREACH/.test(String(err?.message))) {
+        await reconnectDelay(signal);
+      }
       // The reconnect is one more upstream turn, so it waits on the budget too:
       // otherwise it skips the wait and its recordTurn takes the grant of a turn
       // another request was let through for (#77). A token held through a long
       // wait may be near its end, so fetch it again.
       if ((await waitForBudget()).waitedMs > 0) token = await this.resolveToken();
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
       this.copilotSession = this.createCopilotSession(agentForTurn);
       this.currentAgentId = agentForTurn;
       return await this.copilotSession.chat(token, text, model, signal, turnOpts);
@@ -206,6 +259,7 @@ export class ModelSession {
         return true;
       }
     } catch (err: any) {
+      if (err instanceof CachePersistenceError) throw err;
       log.info(`Agent refresh failed: ${err.message}`);
     }
     return false;

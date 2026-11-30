@@ -8,6 +8,8 @@ export {
   forceReauth,
 } from "./auth.js";
 
+export { CachePersistenceError } from "./storage.js";
+
 export {
   generateImage,
   fetchImageBytes,
@@ -49,6 +51,8 @@ export {
   isPremiumOnlyModel,
   requestUsesAgent,
   getTransport,
+  getTransportForModel,
+  STREAMHUB_MODELS,
   getStreamHubScenario,
   workIqEnabled,
   getTurnRouting,
@@ -103,7 +107,10 @@ export {
   findRecognizedShellTool,
   buildSpecMap,
   longHeredocAsWrite,
+  longCommandAsScript,
+  harnessWorkingDirectory,
   strippedTypeMember,
+  toolsBlock,
   type TranscriptStyle,
 } from "./fenced.js";
 
@@ -129,7 +136,42 @@ export {
 export {
   ModelSession,
   type ModelSessionOptions,
+  type TurnSession,
+  type TurnOptions,
 } from "./model.js";
+
+export {
+  AetherSession,
+  AETHER_SCOPE,
+  containerConfig,
+  resetRuntimeEndpoint,
+  resetRuntimeTracking,
+  runtimeCatalog,
+  runtimeEffort,
+  runtimeFailure,
+  sseEvents,
+  textItems,
+  trackRuntimeConversations,
+  type AetherSessionOptions,
+  type RuntimeMode,
+  type SseEvent,
+} from "./aether.js";
+
+export { DEFAULT_LEDGER_DIR, RuntimeLedger, type LedgerEntry } from "./runtime-ledger.js";
+
+export {
+  BACKENDS,
+  defaultBackend,
+  enabledBackends,
+  formatModelId,
+  formatWindow,
+  listModelEntries,
+  resolveModelRoute,
+  runtimeModelFor,
+  type Backend,
+  type ModelEntry,
+  type ModelRoute,
+} from "./backends.js";
 
 export {
   formatMessages,
@@ -147,6 +189,8 @@ export {
   truncateAtFabricatedToolResponse,
   fabricatedToolResponseAt,
   textAfterFirstToolCall,
+  firstToolCallSpan,
+  unreadableToolCall,
   isProseDocument,
   formatToolResponse,
   type Message,

@@ -99,7 +99,18 @@ hypothesis that teaches us something.
 - **Probes live in `scripts/`** — small, single-purpose, read-mostly. Reuse
   `scripts/_probe-chat.mjs` (one M365 turn in → structured result out; supports
   `optionsSets` / `extraAllowed` / `plugins` / `variants` / `tone` / agent
-  overrides) and copy an existing probe rather than starting from scratch.
+  overrides; Chathub by default, StreamHub with `transport: "streamhub"` or
+  `M365_TRANSPORT=streamhub`, as for the proxy) and copy an existing probe rather
+  than starting from scratch. Record the result's `transport` with every turn a
+  probe saves or prints: the variable changes it without a change to the probe.
+  A probe that sets its own scenario, `variants` or `streamingMode` sends the
+  proxy's values over StreamHub (`getStreamHubScenario()`, `streamhub11`,
+  `ConciseV2`): the proxy doesn't use Chathub's included/paid split there. A non-premium account gets
+  no answer under that pair (`officeweb`): since Nov 23 2026 a tone without its own licence gate gets
+  an empty `Success` turn, which the proxy answers with a 502 `scenario_not_served`, and a Claude or
+  GPT-6.x tone gets its model refusal (`InvalidCopilotLicense` before, docs/hypotheses.md §61 F170).
+  There, run StreamHub probes with `M365_SCENARIO=OfficeWebIncludedCopilot`, which the helper's own
+  default reads too.
 - **Quantify with the benchmark** — `scripts/bench/` (Terminal-Bench-style) scores
   real agentic coding tasks objectively, executing every tool call in a
   `--network none` Docker sandbox. To compare *any* lever (tool format, model/tone,
@@ -142,9 +153,10 @@ pnpm test:live      # M365_LIVE=1; live tests that hit real M365 (uses quota)
 - **Run inside the Nix dev shell**: `nix develop --command bash -c '...'`. It provides
   `CHROMIUM_PATH` (a system Chromium; Playwright's bundled one is broken on NixOS), pi, python3
   and curl. Run the bench scripts in it too: `nix develop --command bash scripts/bench/phase-sweep.sh`.
-- Auth uses `~/.config/opencode-m365/secrets.json` (email/password/mfaSecret) +
-  `msal-cache.json`. **This data dir keeps the legacy `opencode-m365` name** — do not
-  rename it or you orphan working credentials.
+- Auth uses `~/.config/opencode-m365/secrets.json` (email/password/mfaSecret, plus an optional
+  client certificate: `clientCertPath`/`clientCertPassword`, README step 2) + `msal-cache.json`.
+  **This data dir keeps the legacy `opencode-m365` name** — do not rename it or you orphan
+  working credentials.
 - Set `M365_DEBUG=1` to log to `~/.config/opencode-m365/debug.log` (`M365_LOG_FILE` renames it and
   `M365_FRAME_DIR` moves the `M365_DUMP_FRAMES` dumps, both relative to that directory). There is **no
   interactive login** — auth is silent-refresh → automated (secrets.json) → fail loudly.
@@ -171,11 +183,16 @@ pnpm test:live      # M365_LIVE=1; live tests that hit real M365 (uses quota)
   would delete the agent another host/PC is still using mid-conversation. A few orphaned
   lightweight bots are harmless. `updateBotInstructions()` is still dead code — we re-create
   rather than update in place. See API doc §10.
-- **Reasoning tones don't work with the agent.** `*-think-deeper` (and bare `gpt-5.4`) route through
-  the `DeepLeo` reasoning pipeline, which meta-analyzes the injected prompt instead of
-  obeying it. Only the default `magic` and the chat tones (`*_Chat`, what the `*-quick` IDs
-  resolve to) behave. The model can't be bound
-  to our (declarative `minimalBots`) agent type at all — see API doc §10 *Agent types*.
+- **Reasoning tones work with the agent; the framing decides whether they obey it.** `*-think-deeper`
+  (and bare `gpt-5.4`) route through the `DeepLeo` reasoning pipeline, which meta-analyzes the injected
+  prompt, and this note used to say they don't work with the agent at all. They do: GPT-5.5 Think Deeper
+  tool-calls with the agent under baseline, and GPT-5.6 Think Deeper under the user-voice framings
+  (`relay_batch` by default). Under baseline 5.6 gave up on file-producing turns (runs with a give-up turn
+  12/14, relay 0/14, relay_batch 0/8, §58 F159): on the agent path
+  M365's own instructions say file generation is disabled, and baseline's `<system>`-tagged block says
+  create the file. When a reasoning tone refuses, read its chain-of-thought frames before blaming the
+  tone. What still holds: the model can't be bound to our (declarative `minimalBots`) agent type as its
+  own model — see API doc §10 *Agent types*.
 - **The `*_Quick` tones are retired — `*_Chat` replaced them. Don't map or probe a `*_Quick` tone.**
   The validator now rejects `Gpt_Quick` and `Gpt_5_{2,3,4}_Quick`, and the unversioned `Gpt_Chat` /
   `Gpt_Reasoning` too. The `quick` / `*-quick` model IDs stay as aliases (never remove
@@ -207,6 +224,14 @@ pnpm test:live      # M365_LIVE=1; live tests that hit real M365 (uses quota)
   `tools.OfficeMCP.*` outright both worked (2026-11-11, real session).
   The confabulation patterns are per-language; add the one the user speaks, not just the one
   you tested in.
+  What the model writes before a tool block (or the comments opening it) goes out as the reply's
+  `content` beside the call, Codex's commentary (`M365_NO_NARRATION=1` off); text after the block is
+  stripped, since it's written before the call ran (§60 F165). The relays ask for the block alone, so
+  GPT-6.2 Sol rarely writes any; `M365_NARRATE=sentence|comment` asks for it (off by default, §60 F166).
+  M365's citation links are dropped from it, and after a re-ask for a damaged or unreadable call it is the
+  first reply's text, not the re-ask's answer ("Resending with…", §64 F181). Text telling the user to run,
+  paste or open a terminal themselves is dropped too (`tellsUserToRunIt`); `sentence` asks in the first
+  person, since "what you're about to do" drew it after a failed run (3 of 3, §64 F183).
 - **`claude-opus` is entitlement-gated and separately metered.** The WS `scenario` decides which
   model serves: `Claude_Opus` is Opus 5.5 on `OfficeWebPaidCopilot` and another model, Opus 4.8 (below), on
   `OfficeWebIncludedCopilot` (`getScenarioForModel`, derived per-turn from the model ID).
@@ -217,10 +242,16 @@ pnpm test:live      # M365_LIVE=1; live tests that hit real M365 (uses quota)
   item (`result.value: "OutOfCredits"`, `result.message`), so a stream reader sees an empty turn —
   read the result (`priorityAccessExhaustionOf`), not the text. The proxy 429s, remembers the wall
   until the reset (midnight UTC; weekly: Monday) and, with `M365_OPUS_FALLBACK_MODEL=claude-opus-4.8`,
-  serves Opus 4.8 instead. Every paid turn carries `throttling.metering` (surfaced in `usage`).
+  serves Opus 4.8 instead. Every paid turn carries `throttling.metering` (surfaced in `usage`;
+  `scripts/metering.mjs` prints it from one `Magic` turn, which lowers no key, §65 F184).
   **Sonnet 5.5 has the same kind of budget, its own** (80/day `ClaudeSonnet55QueryDaily`, 150/week
   `ClaudeSonnet55QueryWeekly` — which has reset daily, not on Monday, §30; `M365_SONNET_FALLBACK_MODEL`). Budgets live in `METERED_BUDGETS`
   (`priority-access.ts`) and `meteredBudgetOf()` maps a model to one; walls are remembered per budget.
+  GPT-6.1 Sol's and GPT-6.2 Sol's (`GPT61SolQuery*` / `GPT62SolQuery*`, daily and weekly) are listed for `usage`
+  and `metering.mjs`, and no model maps to them. On a premium account each `Gpt_62_Sol_Reasoning` turn spent its
+  budget on every route, the included scenario's too (§66 F186), and each `Gpt_61_Sol_Reasoning` turn spent its
+  budget over StreamHub and on the paid scenario, not on the included one (F188); other accounts haven't been
+  read (H66a).
   A new `*Query*` key in `metering` is how a new metered model shows up — add a budget, don't hard-code Opus.
   Don't burn it on sweeps. See docs/hypotheses.md §15, §24 F55, F59 (issue #18), §26.
 - **`claude-opus-4.8` is the same tone on the included scenario — only on a premium account, and
@@ -240,6 +271,19 @@ pnpm test:live      # M365_LIVE=1; live tests that hit real M365 (uses quota)
   as you can into one block" cut turns per task 37% (F60), which is what Opus 5.5's budget counts. Opus 4.5 sometimes ended a tool fence with its native call
   markup (`</invoke>`, `</parameter>`…); the parser strips it (F57), on its own line or glued to the last one (Sonnet 5.5 too), don't "simplify" that away. A call the model writes again as a correction ("Oops… here is the same command") replaces the first copy rather than counting as two. Only a premium account can
   bench it. See docs/hypotheses.md §24, §36.
+- **`claude-auto` (`Claude_Auto`) answers as Opus 5.5, and M365 doesn't charge its StreamHub turns to
+  Opus's budget.** The tone self-IDs as Opus 5.5 on the paid scenario. Over Chathub's paid scenario each
+  turn lowers `ClaudeOpusQuery*` by 1, as `Claude_Opus` does; over StreamHub it lowered nothing (0 of 47
+  turns, 37 of them through the proxy), while StreamHub's `Claude_Opus` and `Claude_Sonnet` turns still
+  spent their budgets (7 of 7, 3 of 3).
+  StreamHub reports no `metering`, so the allowances were read with Chathub paid-scenario turns before
+  and after (E-METER repeats it with `scripts/metering.mjs`). So `claude-auto` is sent over StreamHub whatever
+  `M365_TRANSPORT` says (`STREAMHUB_MODELS`, `getTransportForModel`), under the paid scenario
+  (`PAID_SCENARIO_TONES`), agent-less, and isn't in `meteredBudgetOf`. Don't route it over Chathub.
+  The web client's own "Opus 5.5" item sends `Claude_Opus`, and its selector has no `Claude_Auto` item
+  (F177; `scripts/chathub-tones.mjs` lists the selector's items with no chat turn, F178). Microsoft can
+  start charging these turns at any time without notice: re-run the probe before relying on it. See
+  docs/hypotheses.md §62.
 - **Entitlement-gated ≠ metered.** `gpt-6-think-deeper` (`Gpt_6_Reasoning`) and `claude-sonnet-5`
   (`Claude_Sonnet_5`) need the same paid
   scenario as Opus but carry **no** priority-access budget and throttle like everything else,
@@ -270,7 +314,8 @@ pnpm test:live      # M365_LIVE=1; live tests that hit real M365 (uses quota)
   `proxy-verify --tools` is shell-less. Don't move `Claude_Sonnet` back to a `<system>`-tagged variant, and don't wrap the note
   in `<user>` tags either: tags are just text to it, and the variant that did (`relay_inline`,
   removed) scored 1/20 (§21 F43).
-  **Read its `ChainOfThoughtSummary` frames** (`M365_DUMP_FRAMES=1`) — they say why it refused.
+  **Read its chain of thought** (the debug log's `Chain of thought` lines, or the `ChainOfThoughtSummary`
+  frames under `M365_DUMP_FRAMES=1`) — it says why it refused.
 - **Not every tone serves with the tool agent — `toneUsesToolAgent()` decides, per exact tone**
   (`M365_FORCE_AGENT=1`/`0` overrides it either way).
   Claude tones (except `Claude_Opus`, see above) and `Gpt_6_Reasoning` go agent-less even with tools.
@@ -287,7 +332,10 @@ pnpm test:live      # M365_LIVE=1; live tests that hit real M365 (uses quota)
   `relay_batch` (20/20 at a third fewer turns, 10/10 in real pi). See docs/hypotheses.md §22, §25.
 - **Some tones take the agent only on a premium account — and nothing on the token says which
   account this is.** `Gpt_6_Sol_Reasoning` (`gpt-6-sol`) serves with the agent on a premium account
-  and is the dead route (`InternalError`) on a non-premium one. It is in `PREMIUM_ONLY_AGENT_TONES`:
+  and is the dead route (`InternalError`) on a non-premium one. By November a non-premium account is
+  refused the model itself, agent or not, on either transport (`PremiumModelUnavailableForLicense`;
+  Claude tones `ClaudeUnavailableForLicense`), which the proxy reads as an empty turn: two "Please
+  continue." retries, then a 502 (docs/hypotheses.md §49 F146). It is in `PREMIUM_ONLY_AGENT_TONES`:
   the first tool request carries the agent, and the handler turns a no-content `InternalError` into
   "this account isn't premium" (`noteAgentRouteDead`, process-lifetime) and re-sends agent-less —
   unless the agent already answered for that tone (`noteAgentRouteAlive`): premium accounts emit the
@@ -300,8 +348,9 @@ pnpm test:live      # M365_LIVE=1; live tests that hit real M365 (uses quota)
   sandbox turns; the retest found 13 vs 15, so one small gap is not a reason to hold a default back
   — rerun it. See docs/hypotheses.md §23, §28.
   `Gpt_61_Sol_Reasoning` (`gpt-6.1-sol`) splits the same way and is also routed on the included scenario:
-  its paid scenario serves too but spends a `GPT61Sol*` budget (40/day, 75/week), so don't add it to
-  `PAID_SCENARIO_TONES`. Its default is `relay_batch` too: it didn't add sandbox
+  its paid scenario serves too but spends a `GPT61Sol*` budget (40/day, 75/week), as StreamHub's `officeweb`
+  did on a premium account (§66 F188), so don't add it to `PAID_SCENARIO_TONES`. Its default is `relay_batch`
+  too: it didn't add sandbox
   turns, and it cut turns 17–47% at 40/40 bench, 30/30 real pi. See docs/hypotheses.md §27.
   Agent-less the two are the same to the bench (same solves and turns, framing by framing), except
   that GPT-6.1 Sol stays out of its sandbox when the user-voice note says to (relay_batch: 0 of 80
@@ -331,11 +380,67 @@ pnpm test:live      # M365_LIVE=1; live tests that hit real M365 (uses quota)
   (`restoreStrippedBrackets`, `finalText`, `settleAnswer`); a short reply may have no deltas, so a PowerShell
   call still holding `:Member(` is not run — the handler asks once for full dotted type names, then 502s
   `damaged_tool_call`. Don't "simplify" that into one path. Hypotheses §40 F111.
-
+- **The model's chain of thought goes to the client as `reasoning_content`, and only the
+  `ChainOfThoughtSummary` messages are it.** They arrive as growing full-text snapshots, on both transports
+  (`ChainOfThoughtComposer`, `session.ts`). The other `Progress` messages come from a fixed list
+  (EarlyProgress's "Gathering details…") or report the model's own sandbox actions; don't add them. pi
+  sends the thinking back on its assistant messages; the request schema drops it, so it never reaches M365.
+  See docs/hypotheses.md §50.
 - **A conversation is keyed on the first user message *and* the tool names** (`SessionPool.fingerprint`).
   opencode's title request shares the task's opener but has no tools; keyed on the opener alone it ran in
   the task's M365 conversation, concurrently (#83). Don't add the system prompt or tool descriptions to
   the key: those are where a harness puts per-turn text, and every change starts a new thread.
+- **M365 can lose a conversation's history, and says so.** It answers an opening prompt of about 500k
+  characters but doesn't keep it, on Claude too: the next turn's `numUserMessagesInConversation` reads 1 and
+  the model answers without context (§46 F125, §47 F129). `runBuffered` treats count 1 on a turn that
+  doesn't carry the whole history itself (`wholePrompts`) as a lost history: it stops the turn and re-sends
+  the whole request in a fresh conversation, once per request. So no turn goes up over 400,000 UTF-8 bytes
+  (`M365_TURN_CHUNK_BYTES`, `replay.ts`): a longer history goes as parts the model acknowledges, then the
+  request with the system prompt and tool framing; don't send a long history as one turn. After an answered
+  opening of 200k+ characters is lost, that model's parts are cut to 75% of it for 24 h
+  (`unkeptOpeningChars(model)`). Idle
+  conversations stay pooled 24 h (`M365_CONVERSATION_TTL_HOURS`): the old 30-minute eviction forced
+  those replays, and M365 keeps a conversation for at least 21 h (F126). A part M365 doesn't acknowledge
+  is judged like any turn (`sendParts` hands it to `runBuffered`), a part's count of 1 means the history is
+  gone, and a long turn takes at most `M365_MAX_TURN_PARTS` (12) turns. GPT-6.x reads about 270k tokens a
+  turn and summarizes older turns; Claude reads 2M characters or more and keeps about 1.6M (§47).
+- **A failed turn has text, and it isn't an answer.** `InternalError` with the message's `turnState: Failed`
+  carries M365's canned "Sorry, I wasn't able to respond to that…" (GPT-6.x over its input limit on
+  StreamHub, §47 F128). `turnFailed` handles it as an empty `InternalError`, re-sent once; it isn't the dead
+  agent route, which has no text. The live stream holds the text back. `usage`
+  carries estimated tokens (4 UTF-8 bytes a token; `M365_REPORT_USAGE=0` for zeros), so a client sees its
+  context fill and compacts.
+- **An empty `Success` off the included scenario is the account's licence, not a transient.** Under
+  `officeweb` or the paid scenario a non-premium account gets `Success`, no text and only an EarlyProgress
+  message for a model without its own licence gate, every time (docs/hypotheses.md §61 F170, F171).
+  `progressOnlyTurn` in `handler.ts` stops there with a 502 `scenario_not_served` that names
+  `M365_SCENARIO`. Don't send it down the empty-reply retries, and don't count it with `noteOutcome(true)`:
+  it isn't the thread-rate throttle. The empty-reply path re-checks the tool agent only for a turn that
+  carried it (#150).
+- **StreamHub turns are Work IQ turns unless `M365_WORK_IQ=0`.** They are the web client's request with its
+  Work IQ switch on (`officeweb` and the `bizchat-as-gpt-scenario` entry), and M365 then searches the
+  user's OneDrive and SharePoint on its own and answers from them, other people's documents included.
+  `M365_WORK_IQ=0` sends the switch-off shape: the paid scenario, no entry. `nosearchall`, or leaving the
+  entry out alone, didn't stop the search (docs/hypotheses.md §64 F182).
+- **Cowork and Code are another service, and every turn there costs credits.** A model ID with `(cowork)` or
+  `(code)` (`<model>(<backend>)[_<window>][_credit]`, `core/src/backends.ts`) runs on Copilot's agent
+  runtime (`aether.ts`, API doc §14), not Chat, when `M365_BACKENDS` lists the backend (all three by
+  default; an ID without parentheses always stays on Chat). Its turns are charged to the user's Copilot
+  credits, hundreds for a 2M-character turn (README *Credit usage*), so don't sweep them. Its models
+  follow the runtime's live catalog (`runtimeCatalog`), which dropped every GPT model on Nov 19 2026 and
+  refuses what it doesn't list (§48 F137). The handler skips Chat's machinery there: turn budget,
+  degradation backoff, tool agent, priority access, the Bing fallback, parts (`turnLimit` 0) and the 12k
+  output ceiling. The runtime keeps the history; a turn ends at `rl ok`/`fail`. Its conversations show in
+  the user's Copilot app until deleted (no temporary mode), so the proxy deletes the ones it leaves (five
+  minutes on), drops idle ones after 30 minutes (`M365_RUNTIME_CONVERSATION_TTL_MINUTES`, a timer), and at
+  startup deletes those a stopped proxy left (`runtime-ledger.ts`); never anything it didn't open. A failed
+  request's retry goes into a fresh conversation: the runtime keeps a message once posted (§48 F140).
+  Windows in the IDs are one needle turn each (§48). The Code
+  tab's local sessions ("Long context") run on Office's LLM API, which the proxy's app isn't consented
+  for (§48 F136); don't work around that. A runtime turn with no text is a 502 `runtime_no_reply`, never
+  Chat's "Please continue.": Code's agent works in its own workspace, and each retry re-ran a
+  minutes-long, charged turn (§48 F139). What that agent does goes to the client as thinking: each of its
+  tool calls (`ts` events) becomes a `reasoning_content` line, so a minutes-long turn isn't blank (§60 F163).
 - **A tool turn is stopped once the model's own `<tool_response>` after a call runs past 2,000 chars**
   (#65, `runBuffered` in `handler.ts`): waiting for M365 to finish let invented continuations run for
   minutes, past pi's timeout. Not at the tag itself: M365 keeps the whole message, Sonnet 4.6 seems to
@@ -343,6 +448,35 @@ pnpm test:live      # M365_LIVE=1; live tests that hit real M365 (uses quota)
   2,000-char cap costs none measurable and still ends the runaways (hyp §35 F88, F89). The
   after-the-fact cut stays; the stop only ends the turn sooner. `M365_EARLY_STOP_AFTER` sets the cap
   (`0` = at the tag), `M365_NO_EARLY_STOP=1` opts out.
+- **Two default-on retries spend an upstream turn when a tool turn ends without a call.** First, if the
+  reply had a tool block the parser couldn't read (a fence never closed, an edit without its markers, a
+  tool fence inside another block that never closed; `unreadableToolFence` in `fenced.ts`), the proxy
+  asks once, in the same conversation, saying what was wrong and that the model may reply without it
+  (`M365_NO_FENCE_RETRY=1` off; hyp §51 F152, §67 F189). Otherwise the give-up / confabulation forcing
+  retry (`M365_NO_CONFAB_RETRY=1` off, `M365_CONFAB_RETRIES`). Each costs a turn from the F58 bucket, and
+  on Opus a priority-access unit. Transport/filter retries (Bing-overflow and `Apology` / `Disengaged` in
+  `runBuffered`) run before the re-ask; the forcing retry never follows a re-ask (it would force the call
+  the model was just told it could skip), while `strippedTypeMember` runs after and still guards any
+  PowerShell call the re-ask returns. The re-ask's evidence is a scripted-model run and a 900-reply
+  parser replay, not a live A/B.
+- **The fence scanner nests fences, which CommonMark doesn't; keep that.** Inside an open fence, an
+  opener with an info string and at least that fence's length nests, and a bare line at least as long
+  closes the innermost (`scanFences`). Same-length nesting keeps a document's ```` ```bash ```` examples
+  from running. Longer nesting keeps a call whole when the file it writes holds a four-backtick block:
+  GPT-5.6 and GPT-5.5 Think Deeper write a Markdown guide that way, with a heredoc or pi's `write`.
+  Read the CommonMark way, the guide's ````` ```` ````` line ended the call, so bash ran the heredoc
+  without its `EOF` and the model spent a turn writing the file again (every such call in §67's runs).
+  It also ends a ```` ```python ```` block holding a four-backtick example at its own closer, where the
+  outer's own ```` ``` ```` used to open a block that held the call after it (#139). A longer opener
+  whose closer never comes is read as body after all, as CommonMark reads it, every one still open at
+  the end in one more scan: one scan each made a reply that repeats such a line take a scan per line.
+  A scan can still push an opener that the scan before read as body, so after 8 scans a longer opener
+  no longer nests, as on main (a crafted reply took a scan per repeated unit). Not one that names a
+  tool inside a block that isn't one, which is the call after that block, nor one whose run inside a
+  tool block holds a closer and an opener (```` ``````write_file ```` is a closer glued to the next
+  call's opener). A tool fence inside a block that never closed is asked for again, or read when a
+  native closer ends it; one inside a block that closed, or inside a ```` ```markdown ```` document, is
+  an example and stays prose (hyp §67 F189).
 - **Array/object tool params come back in two shapes; the parser reads both.** The tools block shows
   `edits: <edits>`. Opus writes inline JSON (`edits: [{…}]`); Sonnet 4.6 writes a YAML block list under
   an empty `edits:`, which used to arrive as `edits: []` — 44 of its 47 pi `edit` calls, each a wasted
@@ -352,6 +486,19 @@ pnpm test:live      # M365_LIVE=1; live tests that hit real M365 (uses quota)
   body, no edit pair; opencode's `edit` with `oldString`/`newString`) the model writes `oldString: <first
   line>` and the rest of the text below it, so a string value runs on to the next `key:` line (#82). A
   tool with a body still ends its header at the first line that isn't `key:`; don't extend the run-on to it.
+- **Claude Code and Codex arrive through copilot-api, as `claude-cli/…` / `codex…` user-agents.**
+  Codex's Code Mode `exec` (`functions__exec` there) runs JavaScript, not a shell: `findShellTool`
+  keeps it as the last resort and every shell fence routed to it becomes a nested
+  `tools.exec_command` call (`codeModeShellScript`) — don't route fences to it raw or drop the
+  wrapper. For those user-agents a stream that fails after its 200 ends as assistant text
+  (`M365_STREAM_ERROR_MODE`): copilot-api can't parse the error chunk, and Claude Code retried
+  the turn ten times, each retry opening fresh conversations. Claude Code's `Bash` is Git Bash on
+  Windows, so it gets no PowerShell note (`shellDialect` reads it as POSIX). The client's
+  `prompt_cache_key` (its session id) scopes the conversation key, on top of the opener and the
+  tool names. Their identity lines ("You are a Claude agent, built on Anthropic's Claude Agent
+  SDK", "…running in the Codex CLI") and `<system-reminder>` blocks make M365's models refuse ("I'm
+  Microsoft Copilot") — not Disengage. `M365_HARNESS_PROMPT=clean|lean` strips them (`harness.ts`;
+  Sonnet 5 in Claude Code 0/3 → 6/6). See docs/claude-code-codex.md, docs/hypotheses.md §39.
 - **Account degradation is THREAD-rate, not message-count** (docs/hypotheses.md §9 F13).
   Microsoft throttles *conversations started*, not messages sent — the per-conversation
   counter resets each thread. A bench that opens one fresh conversation per task burns the

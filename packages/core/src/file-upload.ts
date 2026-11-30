@@ -8,7 +8,7 @@ const log = createLogger("file-upload");
 // Document input. The web client doesn't send a document to UploadFile the way it
 // does an image (image-input.ts): it puts the file in the user's OneDrive, in the
 // "Microsoft Copilot Chat Files" special folder, and points the chat message at it
-// with a `LocalFile` annotation (captured upstream on 2026-10-16):
+// with a `LocalFile` annotation (captured 2026-10-16 from the web UI):
 //
 //   POST graph /me/drive/special/copilotuploads:/<name>:/createUploadSession
 //   PUT  <uploadUrl>                         (the bytes)
@@ -108,7 +108,7 @@ export async function uploadFile(dataUrl: string, token?: string): Promise<FileA
   const meta = await fetch(`${GRAPH}/me/drive/items/${item.id}?$select=id,name,webUrl,sharepointIds`, { headers: auth });
   if (!meta.ok) throw new Error(`drive item ${meta.status}: ${(await meta.text()).slice(0, 200)}`);
   const { webUrl, sharepointIds } = (await meta.json()) as { webUrl: string; sharepointIds: { siteId: string; webId: string; listId: string } };
-  log.info(`Uploaded ${name} (${bytes.length} bytes, ${mime}) \u2192 ${item.id}`);
+  log.info(`Uploaded ${name} (${bytes.length} bytes, ${mime}) → ${item.id}`);
   return { id: spoId(sharepointIds, item.id), text: name, url: webUrl, messageAnnotationType: "LocalFile" };
 }
 

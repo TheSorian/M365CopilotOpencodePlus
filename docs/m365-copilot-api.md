@@ -25,7 +25,8 @@ If you read nothing else:
 6. Auth uses **MSAL PKCE with the `nativeclient` redirect**, which a real browser bounces to `/common/wrongplace` — you must scrape the auth code from the *navigation request*, not wait for the redirect to land.
 7. **Tool calling is not native.** It only works reliably if you create a **Copilot Studio agent** and reference it per request; otherwise M365 ignores tool instructions and answers in prose / hallucinates.
 8. M365 has a **"Disengaged" safety filter**: large or jailbreak-looking prompts get a `messageType:"Disengaged"` message with **empty content** — which is easy to mistake for rate limiting.
-9. The **new web client (`copilot.cloud.microsoft`) uses StreamHub**, a second endpoint with the same SignalR protocol but item-based framing; `M365_TRANSPORT=streamhub` makes the proxy use it (§13).
+9. The **new web client (`copilot.cloud.microsoft`) uses StreamHub**, a second endpoint with the same SignalR protocol but item-based framing; `M365_TRANSPORT=streamhub` makes the proxy use it (§13). Not every user gets the new client: some users' client at the same address still uses Chathub.
+10. The web app's **Cowork and Code tabs are a different service**: an agent runtime with a REST + SSE API, its own token scope, longer turns (2M characters on GPT) and a charge in Copilot credits on every turn. The proxy's `cowork` and `code` backends use it (§14).
 
 ---
 
@@ -70,6 +71,28 @@ wss://substrate.office.com/m365Copilot/Chathub/{oid}@{tid}?{query}
 ### Flow: MSAL PKCE
 We use `@azure/msal-node` `PublicClientApplication` with PKCE. The token cache is persisted to `~/.config/opencode-m365/msal-cache.json` and refreshed silently when possible.
 
+MSAL and agent-ID cache snapshots are published through exclusive same-directory
+0600 temporary files: write the full snapshot, fsync and close it, then rename.
+New parent directories are 0700; existing shared parents are not chmodded. Replacing
+an old cache also replaces its permissions. Local publication failures throw
+`CachePersistenceError` (message without paths or cache bytes, with a recognized OS errno;
+its `cause` holds only that code and syscall, e.g. `EBUSY (rename)`),
+not an authentication miss: they must not trigger browser login or optional-agent
+fallback. A failure before rename leaves the previous complete cache intact;
+a directory-fsync failure after rename reports failure but leaves the new complete
+snapshot published. Directory fsync is attempted where supported, not on Windows.
+Windows refuses to rename over a file that another handle has open (a reader, a
+competing writer's rename, a scanner after either), with `EPERM`, `EACCES` or `EBUSY`;
+a scanner held the destination up to 1.6 s at a time. There the rename is retried for
+up to 5 s, unless a directory is in the way. Elsewhere a refused rename fails at once.
+Because the swap is a rename, `M365_CACHE_FILE` on a single
+bind-mounted file fails with `EBUSY`/`EXDEV`, where the earlier in-place write worked:
+mount the containing directory instead.
+This is atomic snapshot publication, **not cross-process MSAL merging or guaranteed
+power-loss durability on every OS/filesystem**. Configured ancestor directories must
+be trusted: a destination symlink is replaced rather than followed, an immediate
+symlink parent is rejected, and hostile ancestor swaps are outside this guarantee.
+
 > **The cache is disposable (tested June 2026, `scripts/token-regen-probe.mjs`).** Delete `msal-cache.json` and the next `getToken()` self-heals: silent fails → automated browser login (stored creds + TOTP) → a fresh, working token in **~12s**, no human in the loop. The regenerated token is **functionally identical** — same `aud`/`appid`/`tid`/`oid`/scopes, only `iat`/`exp`/`uti` change. Point auth at a throwaway cache with `M365_CACHE_FILE` to test this without touching the real one.
 >
 > **Re-auth does NOT clear account throttling** — the fresh token carries the same `oid`, so it lands in the same account-keyed throttle bucket. Throttling is identity-level, not token-level.
@@ -77,16 +100,72 @@ We use `@azure/msal-node` `PublicClientApplication` with PKCE. The token cache i
 > **Observed token scopes** (the Sydney token already carries these): `CopilotPlatform{Content.Process,Files.ReadWrite(All),Mail.Read(.Shared),Presence.Read(.All),Sites.Read.All,Teams.ReadWrite.All,User.Read,License...,ProtectionScopes...,DataLossPrevention...}` + `M365Chat.Read` + `sydney.readwrite`. So the auth we hold already has the entitlements behind Files/Mail/Sites/Teams/Presence — the foundation for any Graph "Work" grounding (hypotheses §8 H8.11).
 
 ### The `nativeclient` redirect gotcha (this one cost hours)
+
+**Windows broker alternative:** `M365_AUTH_MODE=wam` uses MSAL Node's
+`NativeBrokerPlugin` instead of this browser flow. The native broker selects the
+registered `ms-appx-web://Microsoft.AAD.BrokerPlugin/<client-id>` redirect. The
+existing Microsoft client ID and Sydney scopes returned a broker token on Windows
+ARM64 where browser PKCE was blocked by token protection (`530084`); a subsequent
+silent acquisition also succeeded (hypotheses §44). This does not establish that
+every account or policy supports the path. Only account-selection metadata is
+persisted by the proxy; WAM owns refresh tokens. The separate `wam-account.json`
+metadata write is not covered by the MSAL/agent atomic-publication guarantee: it
+writes in place, and an existing file's permissions are not tightened. A failed or
+partial write can affect later account selection. `M365_ENABLE_INTERACTIVE_APPROVAL`
+and `M365_NO_INTERACTIVE` govern native prompts too, with no browser fallback.
+
 The `nativeclient` redirect URI is designed to be **intercepted by an embedded native host** (WebView2 etc.) *before the page loads*. A real browser instead follows the redirect one hop further and lands on **`https://login.microsoftonline.com/common/wrongplace`** ("This is not the right page"). So:
 
 - `page.waitForURL("**/oauth2/nativeclient**")` **misses** the auth code — the `?code=` URL exists only transiently before the bounce.
 - **Fix:** attach a `page.on("request")` listener and pull `code` out of the *navigation request* to `…/oauth2/nativeclient?code=…`. See `runBrowserLogin()` in `auth.ts`.
+
+### WSL Edge login (opt-in)
+The optional WSL Edge path bypasses Playwright and stored credentials after silent MSAL
+acquisition fails. Only `M365_EDGE_LOGIN=1` enables it: `M365_ENABLE_INTERACTIVE_APPROVAL=1`,
+WSL detection and an existing `secrets.json` do not, so every other login path is unchanged.
+`M365_NO_INTERACTIVE=1` vetoes it. The proxy copies the selected profile's History database
+and optional WAL into a private temporary directory, accepts only the exact `nativeclient`
+redirect origin/path with the generated OAuth state, and exchanges its code with PKCE.
+History lookup and Edge's `--user-data-dir` share one resolved user-data root;
+`M365_EDGE_USER_DATA` takes a Linux/WSL path (not Windows syntax or a profile
+subdirectory), converted with `wslpath -w` for the Windows browser launch.
+Copies are removed after each read; a crash may leave one behind, and the redirect may remain
+in Edge history. Node.js 22.13+ with `node:sqlite` is required for this path. See the README's
+WSL sign-in section for profile/path overrides and privacy considerations. Offline synthetic
+history tests do not establish compatibility with every live Edge profile or tenant policy.
 
 ### Automated login quirks (Playwright)
 - The converged AAD login page keeps **hidden duplicate `<input type=password>` nodes**; a naive `fill()` can target a stale hidden one and submit an empty password. Fill the **visible** `name=`-selected field and verify the value landed (`fillVerified()`).
 - Field selectors: email `input[name="loginfmt"]`, password `input[name="passwd"]`, TOTP `input[name="otc"]`.
 - On NixOS, Playwright's bundled `chrome-headless-shell` fails (`libglib-2.0.so.0`); point it at a system Chromium via `CHROMIUM_PATH` (`resolveChromiumPath()`).
 - TOTP codes are single-use per 30s window — space retries past the window.
+- **Client certificates.** With `clientCertPath` (and `clientCertPassword`) in `secrets.json`, both
+  Playwright logins pass the PKCS#12 bundle as Playwright's `clientCertificates` for
+  `https://certauth.login.microsoftonline.com`, `https://certauth.login.microsoftonline.us` and
+  `https://device.login.microsoftonline.com` (`CLIENT_CERT_ORIGINS`, `client-cert.ts`). Which of them asks
+  for it depends on the tenant. Playwright implements the option with a local SOCKS proxy: all of the
+  login browser's traffic goes through it, Node makes each TLS connection and presents the certificate to
+  an origin that asks for one, and Chromium is told to accept the proxy's own certificate. So the servers
+  see Node's TLS handshake, not Chromium's. `DEBUG=pw:client-certificates` logs each connection the proxy
+  makes.
+- **A device certificate needs a macOS or Windows user agent.** For a Linux user agent Entra's sign-in page
+  config says `sDevicePlatformForUi: "Linux"` and `sDeviceState: "Unregistered"`, and Entra doesn't ask for
+  the certificate, so a policy that requires a registered device refuses the sign-in. Set `M365_LOGIN_UA` to
+  a macOS or Windows Chrome user agent. Playwright derives the client hints (`Sec-CH-UA-Platform`) from it;
+  `navigator.platform` keeps the real value. A token from a sign-in that presented a device certificate
+  carries the device's ID in its `deviceid` claim.
+- **An OAuth error ends the login at once.** The `nativeclient` redirect can carry `error`, `error_subcode`
+  and `error_description` instead of a code (a Conditional Access block, a cancel). The login fails with
+  them right away (`nativeclientRedirectCode()`, `login-page.ts`) instead of waiting for its 45 s
+  timeout. With `M365_DEBUG=1` the log also lists each page the login browser loads (`Login page:`, origin
+  and path only, since the query strings carry the OAuth state, the code and the login hint).
+- **Managed Windows PCs (Entra-joined, Intune) can sign in silently with Chrome.** With the Chrome
+  policy `CloudAPAuthEnabled=1`, Chrome signs in with the Windows PRT. The interactive path
+  (`M365_ENABLE_INTERACTIVE_APPROVAL=1`, `CHROMIUM_PATH` set to chrome.exe, a Windows
+  `M365_LOGIN_UA`) got its code in about a second with no prompt. Edge under Playwright fails
+  (`Browser window not found`) when the policy `BrowserSignin=2` forces a profile sign-in first.
+  `resolveChromiumPath()` probes with `command -v`, which Windows lacks, so set `CHROMIUM_PATH`
+  there (hypotheses §39 F104).
 
 ---
 
@@ -169,27 +248,17 @@ parts of the messages a turn carries.
 
 ### Documents in a turn (OneDrive `LocalFile`)
 
-A **document** does not go through `UploadFile`. The web client puts it in the user's OneDrive, in
-the "Microsoft Copilot Chat Files" special folder, and attaches the drive item (captured upstream,
-hypotheses §39 F97):
+A document doesn't go to `UploadFile`. The web client puts it in the user's OneDrive and points the
+message at it (hypotheses §42 F117):
 
 1. `POST https://graph.microsoft.com/v1.0/me/drive/special/copilotuploads:/<name>:/createUploadSession`
-   with the **Graph** token (`Files.ReadWrite.All`), `Prefer: ExtractTextOnCommit`, body
-   `{"item": {"@microsoft.graph.conflictBehavior": "replace", "name": "<name>"}}`; the reply carries
-   `uploadUrl`.
-2. `PUT <uploadUrl>` with `Content-Range` (chunks must be multiples of 320 KiB; the upload URL is
-   pre-authorized and takes **no** bearer token).
-3. `GET /me/drive/items/<id>?$select=id,name,webUrl,sharepointIds` for the `webUrl` and the three
-   SharePoint ids.
-4. The chat invocation's `message.messageAnnotations: [{ id: "SPO_<base64 siteId,webId,listId>_<itemId>",
-   text: <name>, url: <webUrl>, messageAnnotationType: "LocalFile" }]` — base64 without padding.
+   with a Graph token (`Prefer: ExtractTextOnCommit`), then `PUT` the bytes to the returned `uploadUrl`
+   (320 KiB-aligned chunks, pre-authorized with no bearer token).
+2. The chat invocation's `message.messageAnnotations: [{ id: "SPO_<base64 siteId,webId,listId>_<itemId>",
+   text: <name>, url: <webUrl>, messageAnnotationType: "LocalFile" }]`; the ids come from the item's
+   `sharepointIds`.
 
-`core/src/file-upload.ts`; the handler sends it alongside the images, and the OpenAI `file` part's
-`filename` rides into the data URL as `;name=` so the OneDrive name survives formatting.
-
-**Not verified live here.** The upload path is upstream's, with a Graph token from the cached
-login; this account has not been measured against it yet (a failed upload is reported in the turn's
-text, so it never silently answers about a file it never got).
+`core/src/file-upload.ts`; the handler sends the OpenAI `file` parts (`file_data` data URL, `filename`).
 
 ### The mandatory Metrics frame (`type: 1`, `target: "Metrics"`)
 ```json
@@ -221,13 +290,18 @@ There is no `model` parameter. The `tone` string on the chat message picks the m
 | `claude-sonnet-think-deeper` | `Claude_Sonnet_Reasoning` | Claude Sonnet + reasoning (included scenario; not re-identified since 4.5) |
 | `claude-opus` / `claude-opus-5.5` / `claude-opus-5` | `Claude_Opus` **+ paid scenario** | **real Opus — Claude Opus 5.5** (self-IDs "Claude Opus 5.5", cutoff 2026-06, since at least 2026-10-01; it was Opus 5, cutoff 2026-05, in September — `claude-opus-5` is kept as an alias). Reachable ONLY under `scenario=OfficeWebPaidCopilot` (see below). Metered by priority access (below). Tool requests carry the tool agent, with the `relay_batch` framing (hypotheses §24) |
 | `claude-opus-4.8` / `claude-opus-4.5` | `Claude_Opus` **+ included scenario** | **Claude Opus 4.8** (self-IDs "Claude Opus 4.8; Anthropic", cutoff 2026-01 or 2025-01, since 2026-10-11 at the latest; it was Claude Opus 4.5 before, and `claude-opus-4.5` is kept as an alias), premium accounts only, and **not** metered by priority access. Same tone as the row above: the scenario picks the model. Serves with the tool agent and without it on a premium account; on a non-premium one it is the "registered but dead" route either way, which the proxy reports as a 502 `model_route_unavailable`. Tool requests carry the agent: agent-less it has its own code interpreter and, under a framing that doesn't steer it out (`baseline`), works there instead of in the harness (1/10 vs 8/10 with the agent); under `relay_batch`, its default, the two paths tie (30/30 each, 2.60 vs 2.53 turns per task) (hypotheses §36). Tool-less requests go agent-less. Opus 4.5 served ONLY with the agent; its system prompt called it "Claude Opus 5", and it sometimes ended a tool fence with its native call markup (`</invoke>`, `</parameter>`, `</function_calls>`), which the parser strips (§24 F54, F57) |
+| `claude-auto` | `Claude_Auto` **+ paid scenario, over StreamHub** | **Opus 5.5 by self-ID, not counted in Opus's priority-access budget** (2026-11-23, hypotheses §62). Self-IDs "Claude Opus 5.5" (cutoff 2026-06) on the paid scenario over either transport and under `officeweb`, and sends chain-of-thought summaries as `Claude_Opus` does. Over Chathub's paid scenario every turn lowers `ClaudeOpusQueryDaily` and `ClaudeOpusQuery75` by 1, as `Claude_Opus` does; over StreamHub none did, while StreamHub's `Claude_Opus` turns did (below, *priority access*). So the proxy sends it over StreamHub whatever `M365_TRANSPORT` says (`STREAMHUB_MODELS`), under the paid scenario, agent-less. A non-premium account gets `ClaudeUnavailableForLicense` on either transport. On the included scenario the tone self-IDs as the GPT-5 chat model. Default framing `relay_batch` |
+| `claude-fable` / `claude-fable-5.1` | `Claude_Fable` | **Claude Fable 5.1** ("Fable 5.1" in the web client, marked "Uses credits"), mapped since 2026-11-18 — see the `Claude_Fable` note below. Serves on the included scenario; agent-less like every Claude tone but Opus. Its StreamHub turns are charged to the user's Copilot credits. Default framing `relay_batch`, unbenched (hypotheses §45) |
 | `gpt-5.5` / `gpt-5.5-quick` | `Gpt_5_5_Chat` | current GPT generation |
 | `gpt-5.5-think-deeper` | `Gpt_5_5_Reasoning` | |
-| `gpt-5.6-think-deeper` | `Gpt_5_6_Reasoning` | confirmed live 2026-08-06; GPT-5.6 Think deeper |
-| `gpt-5.6` / `gpt-5.6-quick` | `Gpt_5_6_Chat` | "GPT 5.6 Quick response" in the web UI. Live on the **included** scenario since 2026-09-24 — it was entitlement-gated before that (§18), which §12.15 misread as dead |
+| `gpt-5.6-think-deeper` | `Gpt_5_6_Reasoning` | confirmed live 2026-08-06; "GPT-5.6 Sol Think deeper" in the web client's model selector (hypotheses §63 F179) |
+| `gpt-5.6` / `gpt-5.6-quick` | `Gpt_5_6_Chat` | "GPT-5.6 Sol Quick response" in the web client's model selector (hypotheses §63 F179). Live on the **included** scenario since 2026-09-24 — it was entitlement-gated before that (§18), which §12.15 misread as dead |
 | `gpt-6-think-deeper` | `Gpt_6_Reasoning` | GPT-6 Think deeper. Reachable ONLY under `scenario=OfficeWebPaidCopilot` (see below), like Opus — but **not** separately metered. No chat variant: `Gpt_6_Chat` is rejected. Doesn't serve with the tool agent, so its tool requests go agent-less with a user-voice relay framing, `relay_batch` since hypotheses §25 (§22, #41) |
-| `gpt-6-sol` | `Gpt_6_Sol_Reasoning` | "GPT 6.0 Sol" in the web client (not called Think Deeper). Self-IDs as the GPT-6 reasoning model. **Not** gated: serves on the included scenario on every account. Takes the tool agent only on a **premium** account (non-premium: dead route), which the proxy learns at runtime; agent-less it has a sandbox of its own. Default framing `relay_batch` on both paths (hypotheses §23, §28, #23). `Gpt_6_Sol_Chat` is accepted but serves the GPT-5 chat model, so it isn't mapped |
-| `gpt-6.1-sol` | `Gpt_61_Sol_Reasoning` | "GPT-6.1 Sol" in the web client. Self-IDs as the GPT-6 reasoning model. Serves on the included scenario on every account; the paid scenario serves it too but spends the `GPT61Sol*` budget (40/day, 75/week), so the proxy stays on the included one. Like `gpt-6-sol`, it serves with the tool agent attached only on a **premium** account (non-premium: dead route, so the proxy goes agent-less there), and agent-less it has the same kind of sandbox, though unlike `gpt-6-sol` it stays out of it under the user-voice framings (hypotheses §29). Default framing `relay_batch` on both paths (hypotheses §27). Every sibling (`Gpt_61_Sol`, `Gpt_61_Sol_Chat`, `Gpt_61_Reasoning`, `Gpt_61_Chat`, `Gpt_61`) is rejected |
+| `gpt-6-sol` | `Gpt_6_Sol_Reasoning` | "GPT 6.0 Sol" in the web client (not called Think Deeper). Self-IDs as the GPT-6 reasoning model. **Not** gated on a premium account: serves on the included scenario there. A non-premium account is refused it by licence (`PremiumModelUnavailableForLicense`, hypotheses §49 F146), where it served on 2026-10-07 (§29). Takes the tool agent only on a **premium** account (non-premium: dead route, before the licence refusal), which the proxy learns at runtime; agent-less it has a sandbox of its own. Default framing `relay_batch` on both paths (hypotheses §23, §28, #23). `Gpt_6_Sol_Chat` is accepted and unmapped: it self-IDs as the GPT-5 chat model on the included scenario, and as GPT-6 reasoning on the paid scenario and over StreamHub's `officeweb`, where the web client's "GPT-6" item sends it (hypotheses §63 F179, F180, H63a) |
+| `gpt-6.1-sol` | `Gpt_61_Sol_Reasoning` | "GPT-6.1 Sol" in the web client. Self-IDs as the GPT-6 reasoning model. Serves on the included scenario on a premium account (a non-premium account is refused it by licence, `PremiumModelUnavailableForLicense`, hypotheses §49 F146); the paid scenario serves it too but spends the `GPT61Sol*` budget (40/day, 75/week), so the proxy stays on the included one. On a premium account on 2026-11-28 a StreamHub `officeweb` turn spent the budget too and an included-scenario turn still didn't, and the included scenario's reply named the GPT-5 chat model (hypotheses §66 F188). Not in the web client's model selector since 2026-11-25 (§66 F185). Like `gpt-6-sol`, it serves with the tool agent attached only on a **premium** account (non-premium: dead route, so the proxy goes agent-less there), and agent-less it has the same kind of sandbox, though unlike `gpt-6-sol` it stays out of it under the user-voice framings (hypotheses §29). Default framing `relay_batch` on both paths (hypotheses §27). Every sibling (`Gpt_61_Sol`, `Gpt_61_Sol_Chat`, `Gpt_61_Reasoning`, `Gpt_61_Chat`, `Gpt_61`) is rejected |
+| `gpt-6.2-sol` | `Gpt_62_Sol_Reasoning` | "GPT-6.2 Sol" in the web client (since 2026-11-17; picking it sends this tone and no other model field). Self-IDs as the GPT-6 reasoning model, as in the web client. Serves on the included scenario (2026-11-18, n=1) and over StreamHub; the paid scenario's metering carries `GPT62SolQuery*` budgets, so the proxy stays on the included one, like `gpt-6.1-sol`. On a premium account on 2026-11-28 one turn on each route (Chathub's included and paid scenarios, StreamHub's `officeweb`) lowered `GPT62SolQueryDaily` and `GPT62SolQueryWeekly` by 1, and on the included scenario the tone self-IDed as the GPT-5 chat model (hypotheses §66 F186, F187). In the web client's model selector (`RefreshNavPane`) since 2026-11-25 (§66 F185). Default framing `relay_batch`, unbenched (hypotheses §45) |
+| `gpt-6.2-astra` | `Gpt_62_Astra_Reasoning` | "GPT-6.2 Astra" in the web client, marked "Uses credits": its StreamHub turns reported a `billing_info` charge to the user's Copilot credits (`PremiumModelsInM365Chat`, `creditInUse`) on Nov 17–18, and none on Nov 20 (hypotheses §49 F143). Otherwise routed like `gpt-6.2-sol` (`GPT62AstraQuery*` budgets on the paid scenario). The near misses `Gpt_61_Astra_Reasoning`, `Gpt_62_Luna_Reasoning` and `Gpt_63_Astra_Reasoning` are rejected (hypotheses §45) |
+| `gpt-6-astra` | `Gpt_6_Astra_Reasoning` **+ paid scenario** | GPT-6 Astra, also billed to Copilot credits. Gated like `Gpt_6_Reasoning`: the BotConnection apology on the included scenario, served on the paid one and over StreamHub (2026-11-18, n=1). The web client's picker replaced it with GPT-6.2 Astra on 2026-11-17 (hypotheses §45) |
 | `gpt-5.4` / `gpt-5.4-think-deeper` | `Gpt_5_4_Reasoning` | |
 | `gpt-5.4-quick` | `Gpt_5_4_Chat` | was `Gpt_5_4_Quick` (retired) |
 | `gpt-5.3` / `gpt-5.3-quick` | `Gpt_5_3_Chat` | was `Gpt_5_3_Quick` (retired) |
@@ -253,9 +327,11 @@ That third state is the trap: **"didn't error" is not sufficient to conclude a t
 
 The GPT-6 rollout is a useful contrast on exactly this axis: `Gpt_6_Reasoning` is live (under the paid scenario), while `Gpt_6_Chat` is **rejected** — a validator error, not the BotConnection deflection `Gpt_5_6_Chat` used to give. Only one of those two survives a "did it error?" check, and the distinction turned out to predict what happened next: the deflecting tone was gated and later opened up, while the rejected one is simply absent. A `BotConnection` route is worth re-probing; a validator error is not.
 
-Rejected on test: `Anthropic_Claude`, `Claude_Haiku`, `Claude_3_7_Sonnet`, `Gpt_6_Chat`, and (since 2026-09-28) `Gpt_Quick`, `Gpt_Chat`, `Gpt_Reasoning`, `Gpt_5_{2,3,4}_Quick`. Accepted-but-NOT-Claude: `Claude_Reasoning` (self-IDs as GPT-5 — don't use). New tones still appear by pattern (`Gpt_5_N_{Chat,Reasoning}`, `Claude_*`).
+Rejected on test: `Anthropic_Claude`, `Claude_Haiku`, `Claude_3_7_Sonnet`, `Gpt_6_Chat`, and (since 2026-09-28) `Gpt_Quick`, `Gpt_Chat`, `Gpt_Reasoning`, `Gpt_5_{2,3,4}_Quick`; over StreamHub (an `error` item, `InvalidRequest` / `InvalidNote`), `Gpt_61_Astra_Reasoning`, `Gpt_62_Luna_Reasoning` and `Gpt_63_Astra_Reasoning` (2026-11-17). Accepted-but-NOT-Claude: `Claude_Reasoning` (self-IDs as GPT-5 — don't use). New tones still appear by pattern (`Gpt_5_N_{Chat,Reasoning}`, `Claude_*`).
 
 **`Claude_Fable` is a fourth shape: accepted, answers — and answers as something else.** It exists in the real web client's tone list (§12.6), it is accepted here, and it returns content. But it self-identifies as **GPT-5, not Fable**, so "it replied" once again proves only that *a* model answered. Best current reading: the Fable route is gated on the **Frontier program**, and an unentitled account is quietly served the house model instead of being rejected — the entitlement gate degrades silently where the tone validator would have errored. Unlike Opus, no scenario string is known to open it; program membership is not a query parameter. It is therefore deliberately **absent from `MODEL_TONES`** — mapping it would ship a model ID that lies about which model answers — and lives only in `scripts/tone-probe.mjs`, where a self-ID check can catch the day that changes.
+
+**Resolved 2026-11-18 (hypotheses §45 F122): it serves Fable now, and is mapped as `claude-fable`.** Over StreamHub on 2026-11-11 it self-identified as "Claude Fable 5.1". By 2026-11-18 self-ID named no model on any route (the house persona now declines to), so the evidence is indirect: it reported a June 2026 training cutoff on both transports where `Gpt_5_5_Chat` reports June 2024, and its StreamHub turns were charged to Copilot credits, as the web client's "Fable 5.1 — Uses credits" entry says. It serves on the included scenario.
 
 ### Entitlement: `scenario` (and its `licenseType`) gate which models will serve
 
@@ -263,7 +339,7 @@ The WS query carries `scenario` and `licenseType`. We sent `OfficeWebIncludedCop
 
 | `scenario` | `licenseType` | Serves |
 |---|---|---|
-| `OfficeWebIncludedCopilot` | `Starter` | everything in the table above **except** `Claude_Opus` and `Gpt_6_Reasoning`; `Claude_Sonnet` and `Claude_Sonnet_5` are both **Sonnet 4.6**. Exception to the exception: on a premium account `Claude_Opus` serves **Opus 4.8** here, with the tool agent or without it (until October 2026 it was **Opus 4.5**, with the agent only) |
+| `OfficeWebIncludedCopilot` | `Starter` | everything in the table above **except** `Claude_Opus`, `Gpt_6_Reasoning` and `Gpt_6_Astra_Reasoning`; `Claude_Sonnet` and `Claude_Sonnet_5` are both **Sonnet 4.6**. Exception to the exception: on a premium account `Claude_Opus` serves **Opus 4.8** here, with the tool agent or without it (until October 2026 it was **Opus 4.5**, with the agent only) |
 | `OfficeWebPaidCopilot` | `Premium` | the same, **plus `Claude_Opus` and `Gpt_6_Reasoning`** — and `Claude_Sonnet` becomes **Sonnet 5.5**, `Claude_Sonnet_5` **Sonnet 5**, `Claude_Opus` **Opus 5.5** |
 
 **A scenario can change which model a tone IS, not only whether it serves.** `Claude_Sonnet` is live on both scenarios, so a liveness probe (`contentOrigin: "DeepLeo"`) reads the same on each — only a self-ID prompt shows that the included route is Sonnet 4.6 and the paid one Sonnet 5.5 (Sonnet 5 until 2026-10-06; tone-probe ×3, 2026-09-28; tone-probe + agent-tone-probe, 2026-10-06, hypotheses §26). The tone table alone is therefore not enough to route: `claude-sonnet-5.5` differs from `claude-sonnet` only in its scenario, which is why routing is derived from the **model ID** (`getScenarioForModel`, via `PAID_SCENARIO_MODELS`), not the tone. `Claude_Sonnet_5` has the same split (Sonnet 4.6 included, Sonnet 5 paid), but since nothing maps it for 4.6 it simply sits in `PAID_SCENARIO_TONES`. `Claude_Opus` is the mirror image: a paid tone whose included route is a different model (Opus 4.8, premium accounts only), so `claude-opus-4.8` (and the legacy `claude-opus-4.5`) opts back into the included scenario (`INCLUDED_SCENARIO_MODELS`).
@@ -275,7 +351,9 @@ Two things worth separating, because conflating them wastes probes:
 - **`scenario` is the lever.** Flipping it to `OfficeWebPaidCopilot` is what makes `Claude_Opus` serve a real answer instead of the canned BotConnection apology. This also rewrites the old F23 reading of "Opus is a dead tone, 0/3": that measurement was taken on the included scenario, where the observation was correct and the conclusion wasn't. (On a premium account the included scenario has served a different model there since October 2026, Opus 4.8: hypotheses §36.)
 - **`licenseType` is not.** `Premium` is simply the value the paid scenario travels with; setting `licenseType` alone does **not** grant access to different models. We send the pair for coherence with the real client, not because both halves do work.
 
-This is an entitlement, not a bypass: the account has to actually hold the paid/premium access. On a seat that doesn't, the paid scenario is refused outright: the final item carries `result.value: "ForbiddenRequest"`, `errorCode: "InvalidCopilotLicense"`, and a BotConnection reply *"It looks like you don't have a valid licence. To get access, please check with your administrator…"* (~2.5 s). It is about the account, not the tone: `Gpt_5_6_Chat`, `Claude_Sonnet` and `Claude_Opus` were all refused this way (6/6 across two runs, agent attached, 2026-10-01; hypotheses §22 F46), and `Gpt_5_6_Chat` serves on the same account under the included scenario. One exception: with the agent attached, `Gpt_6_Reasoning` returns its dead-route `InternalError` instead (2/2), so an `InternalError` on the paid scenario doesn't prove the account is licensed. The licence refusal is a different wire state from the dead route's `InternalError` + "Sorry, I wasn't able to respond to that". The proxy has no handling for it yet.
+This is an entitlement, not a bypass: the account has to actually hold the paid/premium access. On 2026-10-01 the paid scenario refused a seat that doesn't outright: the final item carried `result.value: "ForbiddenRequest"`, `errorCode: "InvalidCopilotLicense"`, and a BotConnection reply *"It looks like you don't have a valid licence. To get access, please check with your administrator…"* (~2.5 s). It was about the account, not the tone: `Gpt_5_6_Chat`, `Claude_Sonnet` and `Claude_Opus` were all refused this way (6/6 across two runs, agent attached; hypotheses §22 F46), and `Gpt_5_6_Chat` serves on the same account under the included scenario. One exception: with the agent attached, `Gpt_6_Reasoning` returns its dead-route `InternalError` instead (2/2), so an `InternalError` on the paid scenario doesn't prove the account is licensed. The licence refusal is a different wire state from the dead route's `InternalError` + "Sorry, I wasn't able to respond to that". The proxy has no handling for it yet. A non-premium seat was refused the same way under `officeweb`, StreamHub's scenario, on either transport (Nov 20, hypotheses §49 F145). **M365 no longer sends `InvalidCopilotLicense` under either scenario** (2026-11-23, agent-less, hypotheses §61 F170, F171). A Claude or GPT-6.x tone gets its own model refusal, `ClaudeUnavailableForLicense` or `PremiumModelUnavailableForLicense` (below), the same as on the included scenario; on the paid scenario that covers every tone the proxy routes there. A tone without that gate (`Gpt_5_5_Chat`, `Gpt_5_6_Chat`, `magic`) gets a turn that ends `Success` with no text and no `errorCode` (§13).
+
+**A non-premium seat is also refused by model.** On the included scenario, the one it can use, a non-premium account is refused the Claude tones (`Claude_Sonnet`, `Claude_Sonnet_5`, `Claude_Reasoning`, `Claude_Opus`, `Claude_Fable`) with `result.value: "ForbiddenRequest"`, `errorCode: "ClaudeUnavailableForLicense"` ("Claude isn't available with your current license. Choose another model and try again.") and the GPT-6.x tones (`Gpt_6_Reasoning`, `Gpt_6_Sol_Reasoning`, `Gpt_6_Sol_Chat`, `Gpt_61_Sol_Reasoning`, `Gpt_62_Sol_Reasoning`, `Gpt_62_Astra_Reasoning`, `Gpt_6_Astra_Reasoning`) with `PremiumModelUnavailableForLicense` ("This model requires a Premium license…"), in 0.5–2.5 s, on both transports, agent-less or with the tool agent. On Chathub the refusal is only in the final `result`; StreamHub ends the turn at a `request_end` carrying it (§13). That leaves `magic` and the GPT-5.5 and GPT-5.6 tones. The refusals were recorded on another tenant on 2026-11-03 (open PR #99), on a non-premium account on 2026-11-06, and on 2026-11-20 on every non-premium account probed (hypotheses §49 F146). The proxy has no handling for them either: on Chathub it reads the turn as empty, re-sends "Please continue." twice and answers 502.
 
 **The gate is not a budget.** Opus is both entitlement-gated *and* metered by priority access (below), and while it was the only paid-scenario tone those two properties were indistinguishable — it was easy to read "paid scenario" as shorthand for "scarce". `Gpt_6_Reasoning` separates them: same gate, no priority-access allowance, throttled by the ordinary per-conversation cap and thread-rate governor like everything else. Sonnet 5 (`Claude_Sonnet_5`) is the same, and Sonnet 5.5 (`Claude_Sonnet` @ paid) is metered like Opus. So membership of `PAID_SCENARIO_TONES` says what a tone needs to *reach* a model and nothing about what it costs once it does. Downstream code should not infer one from the other — the metered models are listed on their own (`meteredBudgetOf`), the priority-access detector keys on `OutOfCredits` (so it simply never fires for GPT-6), and the framing default is decided per model (`defaultFramingForModel`). Opus and GPT-6 both end up on user-voice relays, for unrelated reasons: on Opus the `<system>`-tagged framings trip the jailbreak classifier and its budget counts turns, hence `relay_batch` (hypotheses §24 F56, F60); GPT-6 runs agent-less, next to M365's code interpreter, hence a relay (§22 F47) — batched, as `relay_batch`, since it cut a third of its turns without sending it to that sandbox (§25 F61).
 
@@ -313,13 +391,19 @@ and, once the weekly allowance is gone:
                 "ClaudeOpusQueryDailyWord": {"remainingAllowance": 40}, "DeepResearch": {"remainingAllowance": 100}, … } }
 ```
 
-Each Opus turn on the paid scenario (agent or not) lowers `ClaudeOpusQuery75` and `ClaudeOpusQueryDaily` by exactly 1, read after the turn; Sonnet 5 turns lower neither. `ClaudeOpusQuery75` is the weekly allowance, 75 turns from the Monday reset (it read 74 after the first turn of the week): the "for the week" refusal arrived when it reached 0. `ClaudeOpusQueryDaily` is 40 per UTC day. One per turn, whatever the prompt size, and `creditScenario: "TotalTurn"`: the budget counts **turns**, not tokens. **Included-scenario turns carry no `metering` at all** — including every Opus 4.5 turn and every Opus 4.8 turn (`claude-opus-4.8`, 0 of 271 turns, hypotheses §36 F90), which is why that model isn't metered.
+`scripts/metering.mjs` reads the map with one such turn, agent-less, on `Magic`, and prints it: the budgets in `METERED_BUDGETS` as a table, every other key as a list. A `Magic` turn lowered no key on a premium account (3 of 3), and left `TotalTurnUsageDaily` unchanged on a non-premium account (2 of 2), where the one reply recorded was empty (hypotheses §65 F184). A premium account's map has fewer keys: 26 against a non-premium account's 49 on 2026-11-28, all of them Claude, GPT-6.1 Sol or GPT-6.2 Sol keys except `DeepResearch`.
+
+Each Opus turn on the paid scenario (agent or not) lowers `ClaudeOpusQuery75` and `ClaudeOpusQueryDaily` by exactly 1, read after the turn; Sonnet 5 turns lower neither. `ClaudeOpusQuery75` is the weekly allowance, 75 turns from the Monday reset (it read 74 after the first turn of the week): the "for the week" refusal arrived when it reached 0. `ClaudeOpusQueryDaily` is 40 per UTC day. One per turn, whatever the prompt size, and `creditScenario: "TotalTurn"`: the budget counts **turns**, not tokens. **Included-scenario turns carry no `metering` at all** — including every Opus 4.5 turn and every Opus 4.8 turn (`claude-opus-4.8`, 0 of 271 turns, hypotheses §36 F90), which is why that model isn't metered. In November a premium account's included-scenario turns carry a map of 5 keys: `DeepResearch` and GPT-6.2 Sol's four (hypotheses §61 F167, §66 F186).
 
 **Sonnet 5.5 has an allowance of its own** (2026-10-06, hypotheses §26 F64). When `Claude_Sonnet` @ paid became Sonnet 5.5 the map gained `ClaudeSonnet55QueryDaily` and `ClaudeSonnet55QueryWeekly`. They read 79 / 149 after the first Sonnet 5.5 turn of the day (a Tuesday, so the week had started a day earlier) and dropped by exactly 1 on each later Sonnet 5.5 turn, agent or not, including a follow-up turn in the same conversation; Sonnet 5 (`Claude_Sonnet_5`), GPT-6 Sol and GPT-5.5 turns lowered neither. So: **80 turns a day and 150 a week**, one per turn, separate from the Opus budget. **The weekly key resets at midnight UTC every day, not on Monday** (three resets running, 2026-10-06 to -08: it read 94 at 21:56Z on a Wednesday and 150 on the first paid turn after midnight; Opus's weekly key stayed at 0 over the same midnight; hypotheses §30), so with 80 a day the 150 never binds. Its refusal text hasn't been observed yet; the proxy assumes Opus's (`OutOfCredits`, midnight UTC; it would remember a weekly wall until Monday, which can't happen while the weekly key resets daily).
 
-**GPT-6.1 Sol's allowance, `GPT61SolQueryDaily` (40) / `GPT61SolQueryWeekly` (75), is spent by `Gpt_61_Sol_Reasoning` on the paid scenario** (2026-10-06, hypotheses §27 F67). The tone turned up after §26 had found the keys with no tone to match. On a premium account each paid-scenario `Gpt_61_Sol_Reasoning` turn lowered the weekly key by exactly 1, agent or not (74 → 69 over five turns, daily 34 alongside), and included-scenario turns carry no `metering` at all and lowered nothing. Both scenarios self-ID identically ("GPT-6 reasoning model"), and nothing else on the wire differs. `gpt-6.1-sol` therefore routes on the included scenario, which also serves every non-premium account (the paid one answers there with `InvalidCopilotLicense`), so it spends nothing. `M365_SCENARIO=OfficeWebPaidCopilot` would put it on the budget, which the proxy doesn't track.
+**GPT-6.1 Sol's allowance, `GPT61SolQueryDaily` (40) / `GPT61SolQueryWeekly` (75), is spent by `Gpt_61_Sol_Reasoning` on the paid scenario** (2026-10-06, hypotheses §27 F67). The tone turned up after §26 had found the keys with no tone to match. On a premium account each paid-scenario `Gpt_61_Sol_Reasoning` turn lowered the weekly key by exactly 1, agent or not (74 → 69 over five turns, daily 34 alongside), and included-scenario turns carry no `metering` at all and lowered nothing. On that date both scenarios self-IDed identically ("GPT-6 reasoning model"), and nothing else in the frames M365 sent differed. `gpt-6.1-sol` therefore routes on the included scenario, so it spends nothing. On 2026-11-28, on a premium account, an included-scenario turn still lowered nothing (its map had GPT-6.2 Sol's keys and none of GPT-6.1 Sol's), while a StreamHub `officeweb` turn and a paid-scenario turn each lowered both keys by 1 (hypotheses §66 F188): there the proxy's StreamHub `gpt-6.1-sol` turns spend the budget, and only a paid-scenario turn's map, read by `scripts/metering.mjs`, shows what is left. On 2026-10-06 that scenario also served non-premium accounts, and the paid one refused them with `InvalidCopilotLicense`; §5 says what each scenario does with such an account now. `M365_SCENARIO=OfficeWebPaidCopilot` would put it on the budget. `METERED_BUDGETS` lists the budget (since 2026-11-28), so `usage` (`x_m365_gpt61sol_*`) and `scripts/metering.mjs` report it; `meteredBudgetOf` maps no model to it.
 
-**What the proxy does with it** (`priority-access.ts`, `handler.ts`): `priorityAccessExhaustionOf()` reads `OutOfCredits` / `result.message` (and still the text, in case a refusal ever streams), and the proxy returns **HTTP 429** with `code: "priority_access_exhausted"`, `param: "day"|"week"` and a `Retry-After` counted to the UTC reset. It remembers the wall until that reset (`activePriorityAccessExhaustion`, per budget), so later requests on that budget get the 429 without an M365 turn. Each turn's allowances are surfaced as `usage.x_m365_opus_daily_remaining` / `x_m365_opus_weekly_remaining` and `usage.x_m365_sonnet55_daily_remaining` / `x_m365_sonnet55_weekly_remaining`. With `M365_OPUS_FALLBACK_MODEL=claude-opus-4.8` (opt-in) the request is re-sent, whole, to that model in a fresh conversation instead of the 429, and later requests go straight there until the reset (issue #18). `M365_SONNET_FALLBACK_MODEL` does the same for Sonnet 5.5 (e.g. `claude-sonnet-5`, which is unmetered). A fallback that names a metered model is ignored.
+**GPT-6.2 Sol's allowance, `GPT62SolQueryDaily` (40) / `GPT62SolQueryWeekly` (75), was spent on every route on a premium account, the included scenario's too** (2026-11-28, hypotheses §66 F186). The keys have been in the paid scenario's map since at least 2026-11-18 (§45 F121), and a premium account's included-scenario map has them too. One `Gpt_62_Sol_Reasoning` turn on each route, Chathub's included scenario, StreamHub's `officeweb` and Chathub's paid scenario, lowered both keys by exactly 1, read with `scripts/metering.mjs` after each turn (n=1 per route); the `…Word` keys didn't change. On Nov 28 the weekly key read 72 while the daily key read 40, so it wasn't reset at 00:00 UTC that day. Whether every account's turns are metered so is open (§66 H66a). `METERED_BUDGETS` lists the budget, so `usage` and `scripts/metering.mjs` report it; `meteredBudgetOf` maps no model to it, and an `OutOfCredits` on `gpt-6.2-sol` is remembered under the model ID, as for any model it doesn't map to a budget.
+
+**Turns over StreamHub spend these budgets without reporting them, except `Claude_Auto` turns** (2026-11-23, premium account, hypotheses §62 F173). A StreamHub turn carries no `metering` map, under `OfficeWebPaidCopilot` too (§13), so the allowances were read with a Chathub paid-scenario `Gpt_5_5_Chat` turn, which lowers none of them, before and after each StreamHub turn (`docs/experiments.md` E-METER repeats it with `scripts/metering.mjs`). Over StreamHub every `Claude_Opus` turn lowered both Opus keys by exactly 1, under the paid scenario (7 of 7) and under `officeweb` (1 of 1), and every `Claude_Sonnet` turn under the paid scenario lowered both Sonnet 5.5 keys (3 of 3). `Claude_Auto`, which self-IDs as Opus 5.5, lowered Opus's keys over Chathub's paid scenario (2 of 2, a one-word prompt included) and **no key over StreamHub** (0 of 10 probe turns under the paid scenario, 0 of 1 under `officeweb`, and 0 of 37 turns of a bench and real-pi runs through the proxy, §62 F176), with a charged `Claude_Opus` StreamHub turn before and after each of the first two. No StreamHub turn carried a `billing_info` item. So `claude-auto` routes to StreamHub's paid scenario (§5 table), and the proxy's budget handling leaves it out (`meteredBudgetOf`). The proxy can't read the allowances on StreamHub, so it can't tell when one is close to 0, and what a StreamHub turn gets once a budget is used up hasn't been observed.
+
+**What the proxy does with it** (`priority-access.ts`, `handler.ts`): `priorityAccessExhaustionOf()` reads `OutOfCredits` / `result.message` (and still the text, in case a refusal ever streams), and the proxy returns **HTTP 429** with `code: "priority_access_exhausted"`, `param: "day"|"week"` and a `Retry-After` counted to the UTC reset. It remembers the exhaustion until that reset (`activePriorityAccessExhaustion`, per budget), so later requests on that budget get the 429 without an M365 turn. Each turn's allowances are surfaced as `usage.x_m365_opus_daily_remaining` / `x_m365_opus_weekly_remaining`, `usage.x_m365_sonnet55_daily_remaining` / `x_m365_sonnet55_weekly_remaining`, `usage.x_m365_gpt61sol_daily_remaining` / `x_m365_gpt61sol_weekly_remaining` and `usage.x_m365_gpt62sol_daily_remaining` / `x_m365_gpt62sol_weekly_remaining`, each when the turn's map has that budget's keys. With `M365_OPUS_FALLBACK_MODEL=claude-opus-4.8` (opt-in) the request is re-sent, whole, to that model in a fresh conversation instead of the 429, and later requests go straight there until the reset (issue #18). `M365_SONNET_FALLBACK_MODEL` does the same for Sonnet 5.5 (e.g. `claude-sonnet-5`, which is unmetered). A fallback that names a metered model is ignored.
 
 On the **streaming** path HTTP 200 is committed before the turn even starts, so there is no status code left to set (except when the wall is already known: then the 429 comes before any stream). Two things cover it instead: `couldBePriorityAccessPrefix()` holds the head of the stream until it can no longer be a refusal (releasing within ~45 chars — one short delta on a normal turn), so the refusal is never forwarded as content; and the failure is then emitted as an in-stream `error` chunk carrying the same `type`/`code` plus `retry_after` in seconds. A streaming client can therefore distinguish a quota wall (back off until the reset) from a transient upstream blip (retry now) without string-matching the message.
 
@@ -336,6 +420,140 @@ Prompt size doesn't matter to this budget — it counts turns (above). So the pr
 > **GPT-6 Sol (2026-10-02, hypotheses §23 F49) splits the same way Claude does:** with the agent, `Gpt_6_Sol_Reasoning` serves GPT-6 on a premium account (4/4, both scenarios) and is the dead route (`InternalError`) on a non-premium one (2/2). Nothing on the access token says which kind of account it is, so the proxy learns it: the tone is in `PREMIUM_ONLY_AGENT_TONES`, its first tool request carries the agent, and an `InternalError` with no content marks the agent route dead for the process and re-sends the request agent-less in a fresh conversation (one ~3 s wasted turn per process on a non-premium account; `M365_FORCE_AGENT=0` skips it, `=1` disables the fallback). A premium account occasionally returns the identical `InternalError` mid-conversation as a transient (hypotheses §23 F52), so once the agent has answered for the tone (`noteAgentRouteAlive`) an `InternalError` is retried like on any other agent tone instead of switching the process agent-less.
 >
 > **GPT-6.1 Sol (2026-10-06, hypotheses §27) splits exactly like GPT-6 Sol:** with the agent, `Gpt_61_Sol_Reasoning` serves on a premium account (8/8 across both scenarios) and is the dead route on both non-premium accounts (3/3, included and paid); agent-less it serves on the included scenario everywhere. It is in `PREMIUM_ONLY_AGENT_TONES` too, and the learned fallback is per tone.
+
+### Reading the picker's model list (no quota)
+
+When the web client's model picker shows a label that matches no known tone, the cheapest first
+check is the picker's own data, which costs no chat turn and no quota.
+
+**The selector's own request (2026-11-23, hypotheses §62 F177, F178).** The web client gets its model
+selector with `POST https://copilot.cloud.microsoft/resources/app-shell-action`, body
+`{"action":"RefreshNavPane"}`. `scripts/chathub-tones.mjs` sends it and prints the items as a table
+with `Tone` and `Title` columns; given the path of a saved reply, it reads that file and sends nothing.
+The items are in
+`store.bizchatAsAgentGpt.clientPreferences.modelSelectorMetadata.availableModelSelectionOptions`, and again
+under `store.bizchatAsAgentGptWebTab`: an object with `type: "item"`, `id` (the tone the item sends) and
+`menuItemTitle`, or a group whose `itemGroup` array contains such objects. Saved to a file, this jq
+filter lists the same items, one line each:
+
+```sh
+jq -r '([.store.bizchatAsAgentGpt.clientPreferences.modelSelectorMetadata.availableModelSelectionOptions[]] +
+  [.store.bizchatAsAgentGptWebTab.clientPreferences.modelSelectorMetadata.availableModelSelectionOptions[]])[] |
+  ([select(.type == "item")] + [select(.itemGroup != null) | .itemGroup[] | select(.type == "item")])[] |
+  "Tone: " + .id + ", Title: " + .menuItemTitle' RefreshNavPane.json | sort -u
+```
+
+The server answers with JSON only when the request sends `Accept: application/json`; without that header
+it returns the app's HTML page (200, `text/html`). The browser's request carries no `Authorization`
+header: the site's session cookies (`OhpAuth`, `OhpToken`, `OH.SID` and others) authenticate it. The
+server accepts a bearer token too, and the token decides what the store holds. With a token for
+`https://m365.cloud.microsoft/v2/M365Copilot.Read.All`, the scope the web app's own sign-in asks for, the
+reply is the whole store, and the proxy's MSAL client gets that token from its cached refresh token; the
+script sends it. With the proxy's Sydney token the reply holds only `store.notebooks`, with
+`"errorMessage": "HTTP 401: "`. With no credentials the server answers 302, to the web app's sign-in page.
+
+On a premium account on 2026-11-23 it listed `Magic` (Auto), `Chat` (Quick response), `Reasoning` (Think
+deeper), `Gpt_5_6_Chat` (GPT-5.6 Sol Quick response), `Gpt_5_6_Reasoning` (GPT-5.6 Sol Think deeper),
+`Gpt_6_Sol_Chat` (GPT-6), `Gpt_61_Sol_Reasoning` (GPT-6.1 Sol), `Claude_Sonnet` (Sonnet 5.5) and
+`Claude_Opus` (Opus 5.5) (hypotheses §63 F179), and no `Claude_Auto`. On a non-premium account the same
+day it had 5 items (`Magic`, `Chat`, `Reasoning`, `Gpt_5_6_Chat`, `Gpt_5_6_Reasoning`) and no Claude or
+GPT-6.x item, so read the list on the kind of account in question. Each Claude item names a policy in
+`policyExpression`, with `policyFailureBehavior: "disable"` and `policyDisabledInfoMessage: "Your
+organization did not enable this model."`; the GPT items have `policyExpression: null`. So a Claude item
+in the list can still show as disabled in the client.
+
+**From the browser's HTTP cache.** The same items can be read without making the request: the client's
+menu JSON pairs a tone `id` with a `menuItemTitle`, for example
+`{"id":"Gpt_5_6_Chat","menuItemTitle":"GPT-5.6 Sol Quick response"}` (a reported reading, Nov 2026). In
+that reading, the browser cache contained a gzip-encoded response body; the following scans for that
+format without capturing traffic:
+
+1. Open the picker once in the signed-in web client, so the menu has been fetched.
+2. Find the cache directory: for Edge on Windows, usually
+   `%LOCALAPPDATA%\Microsoft\Edge\User Data\<profile>\Cache\Cache_Data`. The one reported
+   reading found the bodies in `data_2` there; larger bodies may sit in the `f_*` files, so scan them all.
+3. Save the following as `scan-picker.mjs` and run `node scan-picker.mjs <Cache_Data dir>`.
+   It reads only regular files up to 8 MiB, tries at most 256 gzip signatures per file, and caps
+   each decompressed body at 1 MiB. Skipped files/members and unsupported cache layouts can hide
+   the menu. The cache is sensitive: run locally and review output before sharing it. Only `id`
+   and `menuItemTitle` strings are projected; those values themselves are untrusted and could
+   contain sensitive data. The scan never prints raw objects or error contents.
+
+```js
+// node scan-picker.mjs <Cache_Data dir>
+import { readdirSync, openSync, fstatSync, readSync, closeSync, constants } from "node:fs";
+import { gunzipSync, inflateRawSync } from "node:zlib";
+import { join } from "node:path";
+
+const MAX_FILE = 8 * 1024 * 1024, MAX_BODY = 1024 * 1024, MAX_HITS = 256;
+const found = new Set();
+function headerEnd(b, start) {
+  if (start + 10 > b.length || (b[start + 3] & 0xe0)) throw Error();
+  const flags = b[start + 3];
+  let p = start + 10;
+  if (flags & 4) {
+    if (p + 2 > b.length) throw Error();
+    const n = b.readUInt16LE(p); p += 2 + n;
+    if (p > b.length) throw Error();
+  }
+  for (const flag of [8, 16]) if (flags & flag) {
+    p = b.indexOf(0, p);
+    if (p < 0) throw Error();
+    p++;
+  }
+  if (flags & 2) p += 2;
+  if (p > b.length) throw Error();
+  return p;
+}
+function collect(root) {
+  const todo = [root];
+  while (todo.length) {
+    const v = todo.pop();
+    if (!v || typeof v !== "object") continue;
+    if (typeof v.id === "string" && typeof v.menuItemTitle === "string" &&
+        v.id.length <= 256 && v.menuItemTitle.length <= 256) {
+      found.add(JSON.stringify({ id: v.id, menuItemTitle: v.menuItemTitle }));
+    }
+    for (const child of Object.values(v)) if (child && typeof child === "object") todo.push(child);
+  }
+}
+for (const name of readdirSync(process.argv[2])) {
+  const path = join(process.argv[2], name);
+  try {
+    const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+    let b;
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.size > MAX_FILE) continue;
+      b = Buffer.alloc(MAX_FILE + 1);
+      let n = 0, got;
+      while (n < b.length && (got = readSync(fd, b, n, b.length - n, null)) > 0) n += got;
+      if (n > MAX_FILE) continue;
+      b = b.subarray(0, n);
+    } finally { closeSync(fd); }
+    let hits = 0;
+    for (let i = b.indexOf(Buffer.from([31, 139, 8])); i >= 0 && hits++ < MAX_HITS;
+         i = b.indexOf(Buffer.from([31, 139, 8]), i + 1)) {
+      try {
+        const p = headerEnd(b, i);
+        const inflated = inflateRawSync(b.subarray(p), { info: true, maxOutputLength: MAX_BODY });
+        const end = p + inflated.engine.bytesWritten + 8;
+        if (end > b.length) continue;
+        // Full member validation checks gzip header, CRC32 and ISIZE, unlike raw inflate.
+        const body = gunzipSync(b.subarray(i, end), { maxOutputLength: MAX_BODY });
+        collect(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body)));
+      } catch { /* invalid, incomplete, unsupported or over limit */ }
+    }
+  } catch { /* unreadable file */ }
+}
+for (const item of found) console.log(item);
+```
+
+This scans embedded complete single gzip members, including optional gzip headers; it does not
+understand every browser cache format, concatenated members, other encodings, or bodies exceeding
+its limits. No output is inconclusive, not evidence the menu is absent. The scan has only been
+exercised against synthetic files, not a real browser cache; the location above is one reported
+reading. Capture the picker's requests as in hypotheses §45 F120 if needed.
 
 ### Code interpreter — a real server-side Python sandbox
 
@@ -380,7 +598,7 @@ The final-state bot message (in either the last update frame or the `type:2` str
 | `scores: [{ component, score }]` | Per-message classifier scores. Known components: `BotOffense`, `dea_violation`. Values are tiny floats; `dea_violation` correlates with Disengaged firing. | Surface as `usage.x_m365_dea_score`. Lets clients back off before tripping the filter (empirically: clean tool calls ~1e-8, prose ~1e-6, jailbreak-framed ~1e-3, Disengaged > some threshold above 2e-3). |
 | `offense` | `Unknown` / `None` / etc. | Coarser version of the score signal. |
 | `turnCount` | Authoritative server-side turn count for this conversation. | Cross-check against our local counter. |
-| `turnState` | `Completed` (only value observed). | Explicit "this turn is done" signal. |
+| `turnState` | `Completed`; `Failed` on a turn M365 failed (StreamHub, GPT-6.x over its input limit, hypotheses §47 F128). | Explicit "this turn is done" signal. |
 | `contentOrigin` | `DeepLeo` (reasoning pipeline) / `officeweb` (user echo) / etc. | Tells which back-end answered without parsing text. |
 | `gptIdentifiers[].compliantAgentName` | `3PDeclarativeAgent` when our Copilot Studio agent handled it. | Confirms the agent attachment took. |
 
@@ -398,7 +616,10 @@ See §7.
 `Disengaged` (see §9), `ReferencesListComplete`, `Progress`, `InternalSearchQuery`, `RenderCardRequest`, `EndOfRequest`, … — none of these carry the answer text.
 
 Two `Progress` shapes are worth reading rather than skipping, both first seen on Claude Sonnet 5 (paid scenario, §5):
-- `contentOrigin: "ChainOfThoughtSummary"`, `addToChainOfThought: true` — a summary of the model's reasoning, streamed as it goes. It is the best RE instrument this API has: it says in plain words *why* the model refused a framing ("this looks like a prompt injection…").
+- `contentOrigin: "ChainOfThoughtSummary"`, `addToChainOfThought: true` — the model's reasoning, as it goes. It is the best RE instrument this API has: it says in plain words *why* the model refused a framing ("this looks like a prompt injection…"). The proxy returns it as `reasoning_content` (hypotheses §50).
+  - **Who sends it** (a premium account, agent-less, 2026-11-20, n=1 per tone and prompt): `Claude_Sonnet` @ paid (Sonnet 5.5) and over StreamHub, `Claude_Sonnet_5` over StreamHub, `Claude_Opus` @ included (Opus 4.8) and over StreamHub, and `Gpt_5_5_Reasoning` on both transports; in the Chathub frame dumps from Sep 28 to Nov 9, `Claude_Sonnet_5` @ paid (Sonnet 5) on 21 of 39 turns. Not on every turn: an easy step usually has none. For a puzzle those tones reasoned about, `Claude_Sonnet` @ included (Sonnet 4.6) and `Claude_Fable` over StreamHub sent none and used the code interpreter, and so did `Gpt_62_Sol_Reasoning` over StreamHub; @ included it answered with neither. None of the 34 GPT-6.x turns in the frame dumps carried one.
+  - **What it says:** `Claude_Sonnet`, `Claude_Sonnet_5` and `Claude_Opus` over StreamHub send summaries ("I'm setting up the equations: …"); `Gpt_5_5_Reasoning`'s open with a bold title line (`**Validating Pell sequence calculations** \n…`); `Claude_Opus` @ included (Opus 4.8) sends text that reads like its own thinking ("This is a Pell equation! … Wait, let me check: (1, 0) is also a solution but y must be positive.").
+  - **How it arrives:** one `messageId` per message, a turn can hold several, all of them so far before the answer's first text. A message comes as full-text snapshots, each the last one plus a sentence or so; no cursor names it and no delta extends it. Chathub restates each message unchanged in the final item; StreamHub doesn't restate it. Of 87 such messages in those Chathub dumps, 21 grew over two or more snapshots, and no snapshot rewrote the text before it.
 - `contentType: "Code"` (text "Coding and executing", the command in `hiddenText`) and `contentOrigin: "CreateFileExecutor"` — the model calling its **own** server-side tools. They are declare-to-receive: drop `Progress` from `allowedMessageTypes` and the frames vanish, but the reply still reports `/home/claude` after a tool-call-length pause (10.7 s), so hiding the frames doesn't stop the sandbox (n=1).
 
 ### End of turn
@@ -424,7 +645,7 @@ The final `type:2` frame carries the canonical state of the whole conversation i
 | `messages` | All messages (user + bot, with the final scores attached). |
 | `throttling` | Authoritative quota state. |
 | `result.{value, message, serviceVersion}` | `value: "Success"` + `message:` the final bot text + the M365 service build (e.g. `1.0.03443.34112`). |
-| `turnState` | `Completed`. |
+| `turnState` | `Completed` (`Failed` on a failed turn, §8). |
 | `conversationExpiryTime` | ~30 days out — the conversation itself has a hard expiry. |
 | `conversationTransferToken` | Base64. Decodes to `{"type":"FullConversation","conversationId":"..."}`. Mechanism unclear — possibly a handle for migrating a conversation across sessions/hosts; not yet investigated. |
 | `firstNewMessageIndex` | Which message is "new" since the previous turn — could power smarter delta sends. |
@@ -438,71 +659,117 @@ The final `type:2` frame carries the canonical state of the whole conversation i
 - This is why we **reuse one conversation** across an agent session and send **only new messages** on follow-up turns (delta mode) — every `Please continue.` retry also counts against the 600.
 - There is also opaque **account-level throttling** (rapid-fire requests can start returning empties). It recovers on its own.
 
-### A daily turn allowance on non-premium accounts: `TotalTurnUsageDaily`
+### A daily turn allowance across the whole account: `TotalTurnUsageDaily` (2026-11-22)
 
-On a non-premium account, each Chathub turn's `throttling.metering` map carries
-`TotalTurnUsageDaily`: the turns the account has left today, including turns made
-in the web UI. It falls by exactly 1 per text turn whatever the model, agent or
-not, follow-up or not, and resets at 00:00 UTC. Images, licence refusals and
-StreamHub turns cost nothing. The allowance differs between accounts — 50 on the
-Basic account of the upstream usage-limit study (`docs/quota/` there), 999 on a
-non-premium account in another tenant; a premium account's map has no such key.
-Read the account's own counter instead of assuming a number: the proxy surfaces
-it as `usage.x_m365_total_turns_daily_remaining`. Readings can lag, so keep the
-lowest value of the UTC day.
+On a non-premium account, a Chathub turn's `throttling.metering` map now carries **`TotalTurnUsageDaily`**: the turns the account has left today, the web UI's turns included (day 2, below). It drops by exactly 1 per Chathub turn, whatever the model, agent or not, follow-up turns included, and it resets at 00:00 UTC (the change fell within a 25-second window on the study's account and a 52-second window on another, 2026-11-23; day 2, hypotheses §61 F167). Images, license refusals and StreamHub turns cost nothing, and concurrent turns can overshoot it (day 2; StreamHub on another account too, §61 F172). **The allowance differs between accounts.** The usage-limit study's account (data in `docs/quota/`), a Basic account in one tenant, reads 49 after the first turn of the UTC day, so it gets **50 turns a day**. A non-premium account in another tenant reads 998 after its first turn, so it gets **999** (§61 F167). A premium account's map has no such key. What sets the allowance is open (§61 H61b). The study's tenant has the consumptive-billing flags on (*Other limits the client knows about*, below). So read the account's own counter, `usage.x_m365_total_turns_daily_remaining`, instead of assuming 50. Now and then a turn reports a value higher than one already reported (12 of 120 turns, §61 F167; day 2 has one 48 minutes old), so keep the lowest value of the UTC day.
 
-At 0 the turn is refused from `contentOrigin: "BotConnection"` with
-`result: {value: "OutOfCredits", errorCode: "TotalTurnDailyQuotaExhausted",
-creditScenario: "TotalTurn"}` and the text "You've used your daily chat limit.
-Please try again tomorrow." Every chat model is refused alike, so the proxy
-remembers the wall under one account-wide key and answers every later chat
-request with 429 `daily_turn_quota_exhausted` and `Retry-After` to midnight UTC,
-without sending an M365 turn and without falling back to another model. Image
-generation still works past the limit. The text alone is not enough when the turn
-succeeded: an answer that *quotes* the refusal must not 429 the account. This is
-a different wall from `PerUserThrottled` (§7 below), which refills in about an
-hour. Upstream evidence: §61 F167 and the measurements in m365coder's
-`docs/quota/`; our port and checks in `docs/hypotheses.md` §47.
+On 2026-11-22 a bench took the study's account from 49 to 0 between 01:11:18Z and 01:20:53Z, one turn every ~5 s. The next turn was refused like this:
 
-### An empty turn under a scenario the account isn't licensed for (#150)
+```json
+"result": { "value": "OutOfCredits", "message": "You've used your daily chat limit. Please try again tomorrow.",
+            "errorCode": "TotalTurnDailyQuotaExhausted", "creditScenario": "TotalTurn", "serviceVersion": "1.0.03611.67938" }
+```
 
-On a non-premium account, a model without a licence gate of its own asked under a
-scenario the account isn't licensed for (`officeweb` on StreamHub, or the paid
-scenario) ends `Success` with no text, no error code and only an `EarlyProgress`
-message. It does it on every retry. The proxy stops after the first turn with a
-502 `scenario_not_served` naming `M365_SCENARIO=OfficeWebIncludedCopilot`, instead
-of spending three turns and mistaking the empties for the thread-rate throttle.
-Only agent-less turns take this path: an agent's empty reply keeps the
-deleted-agent recovery. See hypotheses §61 F170/F171 upstream, §48 here.
+The reply comes from `contentOrigin: "BotConnection"` with `turnState: "Failed"`, the same shape as the priority-access wall, and the message names no reset time. This is not `PerUserThrottled` (that one clears in about an hour) and not priority access (that one is per model). Refusals ("no tool is available") showed up before the wall did.
 
-### Recovery re-prompts only assume capabilities the tools declare
+At 50 a day this is the binding limit for an agent harness: every tool step is a turn, so 50 is a few tasks a day. Since ba10843 the proxy handles it: the first refusal is remembered for the whole account, and every chat model gets a 429 `daily_turn_quota_exhausted` with `Retry-After` to midnight UTC, without an M365 turn and without falling back to another model (all of them are refused alike). It goes by the result's `errorCode`; the refusal text alone counts only on a turn that didn't succeed, so an answer that quotes the text doesn't block the account. `usage.x_m365_total_turns_daily_remaining` carries the counter on every answered turn whose map has it. Image generation is not blocked, because it still works past the limit (below).
 
-When a give-up forces a retry, the correction is chosen from the tools actually
-offered (`tool_choice` narrowed first). A recognised shell keeps the measured
-shell prompts byte-for-byte; without one the proxy says to use only the declared
-capabilities and re-exposes the canonical schemas. It never infers a shell from
-an arbitrary tool's argument name (`findRecognizedShellTool`). Upstream §50 F153.
+The key wasn't in the study's log before 2026-11-21, and that log doesn't go back far enough to say when Microsoft added it. In another tenant, a non-premium account's map had 40 keys and no `TotalTurnUsageDaily` on 2026-10-24 (§61 F168). `M365_DEBUG=1` doesn't show the key: it logs each frame cut to 500 characters, and `throttling` comes after the `messages` array. A frame dump (`M365_DUMP_FRAMES=1`) or `M365_TRACE=1` has it.
 
-### A long written answer ending in one example: `M365_LONG_ANSWER_GUARD`
+### How the daily turn limit behaves (measured 2026-11-22 on the study's account, 50 a day)
 
-Off by default. When on, a reply whose single call ENDS a document-length
-(≥1,500 chars) plain-text answer with a heading or a meaningful table is returned
-as text instead of running the example. A closed admission: bullets, markup, code
-and text after the call keep it an action. A false positive would eat a real
-action, so enable it only if you see an answer's trailing command being run.
+Data: `docs/quota/` (`direct.jsonl` for turns sent straight to M365, `sent.jsonl` for turns sent through the proxy, and the proxy log extracted with `scripts/quota-log.mjs`). Tooling: `scripts/quota-direct.mjs`, `scripts/quota-probe.sh`, `scripts/quota-day.sh`.
 
-### A chain of thought the web client shows, exposed as `reasoning_content` (§50 F149–F151)
+**Cost per turn.** 49 consecutive think-deeper turns (01:11–01:21Z, prompts from 300 to 56,000 characters, first turns and follow-ups alike) each took the counter down by exactly 1. An image turn at 01:14Z (`tone: magic`, temporary chat, a `GraphicArt` result) cost **0** and moved no key, `ImageGeneration` (100) included. `ReasoningModelTurnUsage` stayed at 10 through all 49 reasoning turns, so this path doesn't spend it. The client knows an errorCode `ReasoningTurnExhausted` for it, which hasn't been seen yet.
 
-M365 streams the model's reasoning as `Progress` messages with
-`contentOrigin: "ChainOfThoughtSummary"` (growing full-text snapshots; Chathub
-restates them in the final item). The proxy folds them with
-`ChainOfThoughtComposer` and emits each addition as `reasoning_content`: a delta
-in streaming, `message.reasoning_content` otherwise, tool turns included. pi and
-OpenCode show it as thinking with no setting. The other `Progress` messages
-(EarlyProgress's fixed list, sandbox actions) are left out; a rewritten snapshot
-updates the whole text but adds nothing to the stream, which cannot retract.
-`M365_NO_REASONING=1` turns it off. The debug log records each turn's chain of
-thought, which is often the reason a model refused a framing.
+**What 0 refuses.** Every tone tried (`Gpt_5_5_Chat`, `Gpt_5_5_Reasoning`, `Gpt_5_4_Reasoning`, `Gpt_5_6_Reasoning`, `magic`), on Chathub, on StreamHub (included scenario; StreamHub carries no metering at all), and in the web UI. Claude (all tones) and GPT-6.x never reach the meter on that license: they come back `ForbiddenRequest` / `ClaudeUnavailableForLicense` / `PremiumModelUnavailableForLicense`, at any count.
+
+**Two kinds of refusal.**
+- *Fast* (~1.2 s): almost every refusal. The gate is checked before the model runs.
+- *Slow* (10–13 s): the turn right after the one that reached 0 (01:21Z), and one after 23 minutes of silence (01:44Z). The model ran and the turn was judged at the end.
+
+**Images get past it.** At 0, `/v1/images/generations` still produced and delivered the image (12:06Z). The `ImageGeneration` progress frame streams it, and only the final frame turns the turn into `Failed` / `OutOfCredits` / `TotalTurnDailyQuotaExhausted`. The proxy takes the image from the stream and returns 200.
+
+**The wall leaks about 8 %.** Of ~155 text turns the server judged at 0, **12 succeeded** with a normal answer and still reported `TotalTurnUsageDaily: 0`. A run of 120 fresh-conversation `Gpt_5_5_Chat` pongs, one a minute from 13:41Z to 15:41Z, got 10 passes, spread evenly (0–3 per 10 minutes). Passes take 3.5 s on average and refusals 1.8 s. The leak doesn't depend on:
+- the model or tone (`quick` and `gpt-5.5` send the same `Gpt_5_5_Chat` payload);
+- `isStartOfSession`;
+- new conversation or follow-up (one pass was turn 9 of a conversation with 8 refusals in it);
+- idle time (probes after 3, 5, 7, 10, 15, 20 and 30 minutes of silence were all refused).
+
+It looks like the gate failing open now and then. The proxy doesn't use it: hammering for a ~1-in-12 pass costs thread-rate budget (F58) and is working around the limit.
+
+**Web UI at 0.** The same refusal text, plus a card "**Upgrade to keep going** — You've reached your daily chat limit. Upgrade your plan to get more Copilot features and usage." with an Upgrade button. The client builds it from the final frame's `result.errorCode` (`TotalTurnDailyLimitUpsell`, behind the flag `enableTotalTurnDailyLimitUpsell`, AAD accounts only). No `MeteringInfo` frame, no `throttling.meteringLimitAlerts`. Adding the web client's opt-in variants `feature.EnableMeteringThrottleChatRequest` and `feature.EnableFreeMSA_AADUser100TurnLimit` to the WS query doesn't change the refusal.
+
+**Not this limit.** `PerUserThrottled` ("We're temporarily unable to respond to this volume of requests") is the thread-rate bucket of hypotheses §24 F58 (~100 turns, refilling ~1.6 a minute, then a ~1 h hold). All 25 occurrences in the study's proxy log came in one burst on 2026-10-14 (11:28–12:01Z). None have come since.
+
+**Other limits the client knows about** (bundles from 2026-11-22). Upsell reasons: `MaxTotalTurn TotalTurnDailyLimit ReasoningTurnLimit ConversationTurnLimit MaxDailyUsage MaxPromptPerSession MaxCharactersPerQuery MaxOneFileUploadPerPrompt FileSizeLimit MaxGPTImageAnalysis MaxGPTImageAnalysisUpgrade`. Result codes: `TotalTurnDailyQuotaExhausted`, `ReasoningTurnExhausted`, `ConversationTurnLimitReached` (also `turns >= maxTurns` on the conversation), and `creditScenario` values `TotalTurn` and `ImageKnowledge` ("Max GPT Image analysis per account"). The flag `enableFreeAadUser100TurnLimit` adds the variant `feature.EnableFreeMSA_AADUser100TurnLimit`, which suggests a 100-turn per-conversation cap for free AAD users. The study's tenant has the consumptive-billing flags on in its loki config (`PLGSDKConsumptiveBilling`, `EnableConsumptiveBillingCostCommand`, `EnableConsumptiveBillingCreditRequestScenarios`). Whether they are what sets its allowance to 50 is open (hypotheses §61 H61b).
+
+### Day 2 (2026-11-23, the study's account): reset, cost per kind of turn, overshoot
+
+Run with `scripts/quota-day.sh` (rows `reset`, `c*`, `sh-*`, `web-*`, `burn`, `race-*`, `zero-d2` in `direct.jsonl`). Anything that doesn't report a value of its own was bracketed by control pongs.
+
+**Reset: midnight UTC.** A probe every 20 s was refused at 23:59:43Z and answered at 00:00:08Z with `TotalTurnUsageDaily: 49`. No frame carries a `resetAt`.
+
+| Turn | Cost |
+|------|------|
+| Chathub text turn, any included tone (`Gpt_5_5_Chat`, `Gpt_5_5_Reasoning`, `Gpt_5_4_Reasoning`, `Gpt_5_6_Reasoning`, `magic`) | 1 |
+| 60,000-character prompt; 400,035-character prompt (accepted, answered) | 1 |
+| Turn with a web search (weather) | 1 |
+| Follow-up turn in a conversation (proxy, delta mode) | 1 |
+| Web-UI turn (copilot.cloud.microsoft, which goes over Chathub) | 1, same counter (the web turn read 27, between API turns reading 28 and 26) |
+| Cancelled turn (socket closed 2.5 s in, mid-answer) | 1 |
+| Image generation (`/v1/images/generations`) | **0** (also seen 3× on day 1 and in the other thread's run) |
+| `ForbiddenRequest` license refusal (Claude) | **0** |
+| **StreamHub text turn**, with a real answer, on `Gpt_5_5_Chat`, `Gpt_5_5_Reasoning` and `magic` | **0** (6 turns; a control 16 minutes later showed no delayed charge) |
+
+StreamHub turns aren't charged, but they are refused at 0 (day 1). They don't get around the wall; they just don't count toward it. StreamHub carries no `throttling.metering` and no `billing_info`. The proxy uses Chathub by default (`M365_TRANSPORT=streamhub` switches it, with the agent caveats in hypotheses §49 F144; a non-premium account also needs `M365_SCENARIO=OfficeWebIncludedCopilot`, or a model without its own licence gate gets empty turns, §13). Switching the proxy to save quota is a decision for a person, not a default: it relies on a metering gap that Microsoft can close at any time.
+
+**Concurrent turns overshoot 0.** With 1 turn left, 6 turns were started within 2.6 s. **5 succeeded** (the 4 that started within 0.5 s of each other, plus the first). Only the one that started last was refused. The check before the turn isn't atomic with the decrement, so turns already in flight all pass. The counter stops at 0, so it doesn't show the overshoot.
+
+**The counter is read from somewhere that can lag.** At 01:00:44Z one turn reported `TotalTurnUsageDaily: 29`, which is the value from 48 minutes earlier (00:12:05). The true value was 23, and the next turn, 5 s later, reported 22. Every other key in the map was the same. A lagging, replicated count would also explain the ~8 % of turns that get through at 0 (day 1).
+
+**The web UI gives no warning before 0.** Screenshots after web turns at 5, 2 and 1 turns left show only the answer. No banner, and no `meteringLimitAlerts`, `MeteringInfo` or `billing_info` in the frames. The only UI is the "Upgrade to keep going" card at 0.
+
+**Refusals at 0.** After today's 0, the refusals were fast (1.8 s; 2.5 s inside the race). Both of day 1's slow (10–13 s) refusals were on large requests: a think-deeper agent follow-up and a 24k-character prompt. So the slow kind is more likely the cost of loading the request than the model running. That isn't settled.
+
+**What's still unknown**
+- Why `ReasoningModelTurnUsage` (10) never moves, and what triggers `ReasoningTurnExhausted`.
+- Whether the free AAD 100-turn per-conversation limit applies to the study's account (no conversation here went past 9 turns).
+- What the ~8 % leak at 0 is exactly (a lagging replica fits but isn't proven).
+- Whether Teams and the Office apps (other surfaces) share the counter. Only the web UI was tested.
+
+### The API behind usage limits (2026-11-22)
+
+Found in the web client's bundles (all 2,356 rspack chunks, listed in `runtime.<hash>.js`, public on `res.public.onecdn.static.microsoft/midgard/versionless-v2/`). There are three channels. Only the first applies to the study's account.
+
+**1. In-band on the chat stream.** This is where the chat client reads limits. The client's parser (`meteringInfo` / `billing_info` handling in the Sydney client chunk) knows three frame kinds:
+- `throttling.metering`, every turn: `{<key>: {remainingAllowance}}`, as above. The full key list on 2026-11-22: `TenantDataAccess ImageAnalysis LLMOnly VisualCreator PersonalDataAccess GraphicArt CodeInterpreter FileReference DeepResearch CopilotTuning DeepWork WXPAgentMode NotebookCowork ImageGeneration ClaudeOpusQuery ClaudeOpusQuery75 ClaudeOpusQueryDev ClaudeOpusQueryC1 ClaudeOpusQueryC2 ClaudeOpusQueryDaily(…C1/C2) ClaudeOpusQueryHourlyDev ArtifactGeneration ReasoningModelTurnUsage ClaudeOpus(55)Query{Daily,Weekly}Word Gpt6Query{Daily,Weekly} GPT61SolQuery{Daily,Weekly}(Word) ClaudeSonnet55{Query,}{Daily,Weekly}(Word) TotalTurnUsageDaily GPT62SolQuery{Daily,Weekly}(Word) GPT62AstraQuery{Daily,Weekly}(Word) CostQuota`.
+- A `MeteringInfo` message carrying `meteringInfo: {meterError, meteredResource, hasAccess, remainingAllowance, totalAllowance, resetAt, serviceName, meteredModelInfo.modelId}`. The client shows its "limit reached" banners from this, behind the flag `enableMainlineDaybreakMeteringInfoBanners`. The enums are `meteredResource` ∈ `CostQuota TenantDataAccess ImageAnalysis LLMOnly VisualCreator PersonalDataAccess GraphicArt CodeInterpreter ClaudeOpusQuery FileReference VoiceRealTime VisionRealTime DeepResearch CopilotTuning DeepWork WXPAgentMode NotebookCowork ModelUsage ImageUpload AICredits` and `meterError` ∈ `None Limit Billing ImageGenInsufficientTokensThrottled`. The banner kinds are `ModelUsage` (a per-model limit), `CostQuota` and `ImageCapacity`. None has turned up in this proxy's logs yet.
+- A `billing_info` frame (StreamHub persistent stream) carrying `billingInfo: {usageBasedBillingUtilizationPercentage (-1..100), usageBasedBillingResetOn, serviceMeterName, status: creditInUse|creditNotInUse|outOfCredit}`, plus a `cost_info` frame. These feed the header's `creditStatus` meter, behind `enableUbbUsageState` / `enableAadUbbCreditBanners`. The model picker's options carry the same fields (`usageBasedBillingEnabled`, `usageBasedBillingUtilizationPercentage`) when a model is billed by usage.
+
+**2. AI-credits entitlement, GraphQL on `loki.delve.office.com/api/v2/graphql/`.** The request is a POST with `ConvertSimpleRequest=POST`; the auth headers go in the JSON body as `__request_headers`, not as real headers. The client sends `fetchAiCreditsQuery`:
+```graphql
+viewer { aiCredits {
+  evaluateAiCredits(input: {evaluationTypes: ["Usl","Capacity"], entitlements: ["AICredits"], context: {services: $services, operationType: "OR"}}) {
+    entitlements { hasAccess serviceName availableQuantity entitledQuantity uslDetails{evaluationResult licenseId} capacityDetails{billingPlanId evaluationResult billingPolicyEvaluationResult} } }
+  creditRequests { requestId state approvedCredits … } } }
+```
+Valid services: `PremiumModelsInM365Chat`, `M365CopilotChatAdvancedWork`, `ResearcherCritiqueAndCouncil`. A wrong service name gives "Neptune request failed". There are also mutations `creditRequestCreate` / `creditRequestUpdate` (asking the admin for more credits). On the study's account all three services return `hasAccess:false`, 0/0, USL `Skipped` and Capacity `Skipped`, which the client maps to `NotConfigured`: its tenant has no AI-credits plan. The same endpoint serves `PLGEnvironmentQuery` (upsell scenarios).
+
+**3. Cowork v2 ("Aether") REST**, base `aether-*.microsoft.com/api` or a routed `*.island.powerapps.com` gateway: `GET /users/me/cost` and `GET /users/me/creditRequest`, next to `/v1/tasks`, `/conversations` and `/projects`. That's Cowork's agentic billing, not chat.
+
+To call #2: take the `__request_headers` from the app's own `PLGEnvironmentQuery` POST, swap in the query and variables, and post to the same URL. It's read-only and costs no chat turn.
+
+### What the web UI shows about usage (2026-11-22, the study's Basic account)
+
+Read-only look at copilot.cloud.microsoft, no chat sent. The plan label under the account name reads **"M365 Copilot (Basic)"**, and its info tooltip says "Availability may be limited during peak demand." That is all there is: **no usage meter**, nothing in the model picker (Auto / Quick response / Think deeper / GPT ▸) and no usage page in Settings. The `PLGEnvironmentQuery` call (loki.delve.office.com) asks for the scenarios `ImageLimitsCapacityUpsell` and `ImageLimitsDailyLimitUpsell` but only gets an "Upgrade" button back, so the image-limit UI seems to show up only once a limit is hit.
+
+Microsoft has built a full meter UI, though. It's in the PLG SDK strings (`res.public.onecdn.static.microsoft/midgard/versionless-v2/plg-sdk-ui-strings/en-gb.<hash>.json`, 354 keys) and is waiting for a plan that turns it on:
+
+- **Consumer tier:** a *weekly AI limit*. There's a banner ("{0} of weekly AI limit remaining", "Weekly AI limit reached"), the fallback "continue with Copilot Chat until your limit resets on {0}", and Copilot Credits that take over once the limit is used up.
+- **Org tier (`consumptiveBilling`):** *monthly credits* set by an admin, per user or as a shared group pool. There are banners at 50% and 20% remaining, "{n} credits used for this chat", and a "Usage" dialog with a meter ("Your usage limit" / "Shared usage pool"), a daily bar chart of credits spent, and credits broken down by use case, chat, task and session. It covers Chat ("Advanced models in Chat"), Code, Cowork and Autopilot. "Limits reset on {0}" is the first of the month.
+
+None of those strings is "daily chat limit"; that text comes from the server. Watch for the **Usage dialog or credit banner appearing on the study's account**: it would mean its tenant moved onto metered credits, and the turn-count assumptions above stop holding.
 
 ### Account degradation under sustained use (observed June 13 2026)
 
@@ -558,8 +825,11 @@ pool (per model, for the TTL) to replay histories that long every time.
   the same IDs (reconnect, agent refresh, or reset). Only `newConversation()`
   clears it. This prevents recreation from marking a continuation as a first
   turn; it does not prove that upstream retained the conversation.
+- An idle watchdog starts before handshake and restarts on every received frame. It fails the handshake promise or, after handshake, the stream after `M365_TURN_IDLE_MS` of silence (default 120 seconds). However a turn ends — Chathub's type 2/3/7 frames, StreamHub's `request_end` or `error` item or its EndOfRequest grace timer, the watchdog, a socket error or the transport's close — it ends through one path that settles the turn's text (restoring the `[word]:` tokens M365 strips from the final snapshot) before the stream completes. Recognized pre-stream network failures wait `M365_RECONNECT_DELAY_MS` (default 5 seconds, 0 disables the delay) before the existing budget-gated retry; abort cancels that delay and prevents the resend. These are client-side safeguards, not proof of why a server was silent.
 - **Send `X-RoutingParameter-SessionKey: <ConversationId>` as a header on every upgrade.** Without it the front end spreads a conversation's connections over backends in two regions (`x-calculatedbetarget` in the upgrade response names the one you got), which keep separate copies of the conversation: the turns fork, the server's `turnCount` steps back (1,2,3,2,4,…), and the model answers from a partial history. The query-string form does not pin. See hypotheses §32 F85 and `scripts/fork-probe.mjs`.
 - Because the server remembers prior turns, follow-ups should send **only the new messages** (the delta), not the whole history. Re-sending the full history confuses it and burns quota. See `ModelSession`/`CopilotSession` and `SessionPool` (`handler.ts`).
+- **M365 doesn't keep an opening prompt of about 500k characters.** It answers the turn, but the conversation's next turn finds nothing there: its `numUserMessagesInConversation` reads 1 and the model answers without context (420k kept, 540k not; every turn on one backend, with or without the routing header; hypotheses §46 F125). Claude too: a 900k opening on Sonnet 5 wasn't kept (§47 F129). So a follow-up turn whose count is 1 has lost its history, and that is how the proxy notices: it stops that turn and re-sends the whole request in a fresh conversation (`handler.ts`). And it never sends a turn over 400,000 UTF-8 bytes (`M365_TURN_CHUNK_BYTES`): a longer history goes up as parts the model acknowledges, then the request (`replay.ts`, F131). The conversation itself lasts: one idle for 21 h still had its history (F126).
+- **How much a model reads (§47).** In one turn: GPT-6.x about 270k tokens (780k characters answered, 900k refused, the Astras included), the Claude models 2M characters or more (Sonnet 5 refused 2.6M). On StreamHub (the transport tested) GPT-6.x refuses with `request_end` `InternalError` from M365's "GHCP runtime", and its message, `turnState: Failed`, carries M365's canned "Sorry, I wasn't able to respond to that…" as text: that is no answer. Claude refuses with `InvalidRequest (InputTokenLimitExceeded)`. Over a conversation of turns M365 keeps: Claude has about 1.6M characters verbatim, and by 2M M365 had dropped the oldest turn whole; past its window GPT-6.x works from a summary of the older turns.
 - The proxy adds `disableMemory=1` to the Chathub URL **by default** — M365's temporary-chat control. Both halves are verified (§16 F28/F29, `scripts/temporary-chat-probe.mjs`): the live `ConversationId` still retains multi-turn context across turns, and the thread never appears in the Copilot history sidebar. Without it the proxy leaves one saved thread per prompt in the user's history. The trade is that a proxy conversation can't be recovered from the UI afterwards; `M365_SAVE_HISTORY=1` opts back into saved history.
 
 ---
@@ -710,18 +980,18 @@ Two behaviours of the chat-tuned model distort any naïve "is it tool-calling ye
 ### Creating the agent (`agent.ts`)
 1. **Discover the environment** via the BAP API:
    `GET https://api.bap.microsoft.com/providers/Microsoft.BusinessAppPlatform/environments/~default?api-version=2023-06-01`
-   → `name` like `Default-<tenantGuid>`.
-2. **Build the Power Platform host.** `envId` is the tenant GUID with dashes stripped. Power Platform splits it across **two DNS labels**: everything but the last two characters, then those two characters as a label of their own —
+   → `name` like `Default-<tenantGuid>` or a bare environment GUID.
+2. **Build the Power Platform host.** Strip dashes and lowercase the ID. Use the `default` host prefix only when the name starts with `Default-`; a bare GUID has no prefix. Power Platform splits the ID across **two DNS labels**: everything but the last two characters, then those two characters as a label of their own —
 
    ```
-   default<envId[..-2]>.<envId[-2..]>.environment.api.powerplatform.com
+   [default]<envId[..-2]>.<envId[-2..]>.environment.api.powerplatform.com
    ```
 
    e.g. `…9a0eeaa273df` → `default…9a0eeaa273.df.environment.api.powerplatform.com`.
 
    **This was previously documented (and implemented) as a hardcoded `.df.` plus a "trim the last 2 characters" DNS quirk.** That is wrong, and it was invisible here because this tenant's env ID *ends in* `df` — so the trimmed candidate landed on the correct host by coincidence. Any tenant whose env ID ends in something else got two names that don't resolve, and provisioning failed outright. Measured (@FreemindTrader, [#8](https://github.com/cramt/m365-copilot-proxy/issues/8)): for an ID ending `df` the old and new forms hit the same host (200, byte-identical bot list); the full-length label `ENOTFOUND` either way. Implemented in `getEnvironmentUrl()`.
 3. **Create a bot** via the Copilot Studio `minimalBots` API (`…/copilotstudio/minimalBots/api?api-version=2022-03-01-preview`), with the tool-calling instructions as the GPT component's `instructions` text.
-4. **Publish** it → returns a `TitleId`.
+4. **Publish** it → returns a `TitleId`. A `CopilotExtensibilityNotEnabled` denial during creation or publication is treated as a tenant-policy block for the process lifetime: subsequent resolution returns no agent, including forced refresh. A policy-denied publish is not deleted and recreated; ordinary publish failures retain the existing delete-and-recreate recovery. Restart after the policy changes.
 5. The usable **agent id** is `T_{titleId}.{botId}.gpt.default`, cached in `~/.config/opencode-m365/agent-id.json`.
 
 ### Referencing the agent in a chat turn
@@ -801,7 +1071,7 @@ Evidence (`scripts/dataverse-bot-probe.mjs`, with a `<org>.crm4.dynamics.com/.de
 | 23 | **Code interpreter is real:** `cwc_code_interpreter*` optionsSets + `GeneratedCode` msg type → genuine server-side Python execution. Proxy enables it on the agent-less path. **GPT-6 Sol runs `bash -lc …` in a sandbox (`/mnt/data`, `/home/oai`) agent-less even without those optionsSets** (hypotheses §23 F50) | §5 |
 | 24 | **`optionsSets` was sent empty** — leaves code-interpreter/memory/custom-instructions/image off the table. Reference impls (PyRIT, kuchris) populate it | §5/hypotheses §8 |
 | 25 | **`scenario` gates the model list.** `Gpt_6_Reasoning` is a dead route on `OfficeWebIncludedCopilot` and a real model on `OfficeWebPaidCopilot`, and so was `Claude_Opus` agent-less until October 2026 (on a premium account it is now Opus 4.8 on the included one, Opus 5.5 on the paid one, §36). `licenseType: Premium` rides along but unlocks nothing by itself. Proxy derives it per-turn from the model ID. The scenario can also change which model a tone is: `Claude_Sonnet` is Sonnet 4.6 included and Sonnet 5.5 paid (Sonnet 5, now `Claude_Sonnet_5`, until 2026-10-06). The gate says nothing about metering — GPT-6 and Sonnet 5 are gated but not separately budgeted | §5 |
-| 26 | **Priority-access caps — Opus 5.5 (40 turns/day, 75/week) and Sonnet 5.5 (80/day, 150/week), one per turn** — end the turn with `result.value: "OutOfCredits"` and a refusal that is NOT streamed — it exists only in the final item — so a stream reader sees an empty turn and every generic guard misreads it. Read the result; the proxy 429s, remembers it per budget until the reset (midnight UTC; weekly: Monday — though Sonnet 5.5's weekly key has reset daily, hyp §30), and can fall back (`M365_OPUS_FALLBACK_MODEL`, `M365_SONNET_FALLBACK_MODEL`) | §5/§15, hyp §24 F59, §26 |
+| 26 | **Priority-access caps — Opus 5.5 (40 turns/day, 75/week) and Sonnet 5.5 (80/day, 150/week), one per turn** — end the turn with `result.value: "OutOfCredits"` and a refusal that is NOT streamed — it exists only in the final item — so a stream reader sees an empty turn and every generic guard misreads it. Read the result; the proxy 429s, remembers it per budget until the reset (midnight UTC; weekly: Monday — though Sonnet 5.5's weekly key has reset daily, hyp §30), and can fall back (`M365_OPUS_FALLBACK_MODEL`, `M365_SONNET_FALLBACK_MODEL`). Turns over StreamHub spend them without reporting a `metering` map, except `Claude_Auto` turns, which spend none (`claude-auto`) | §5/§15, hyp §24 F59, §26, §62 |
 | 27 | **The final text loses `[word]:`.** M365's post-processing deletes a bracketed word, the colon after it and the whitespace after that from a message's final snapshot — in code blocks too, and not every occurrence: `[regex]::Replace(` → `:Replace(`, `if row[col]:` + newline + indent → `if row` glued to the next line, `{[key]: 1}` → `{1}`. Dotted names (`[IO.File]::`), `[x] :` and brackets without a colon survive. Both transports, every model tried. The token deltas carry the model's own text; a short reply may have none. The proxy restores from the deltas (`restoreStrippedBrackets`), asks PowerShell for full dotted type names, and doesn't run a PowerShell call left with `:Member(` | hyp §40 F111 |
 
 ---
@@ -813,7 +1083,9 @@ Evidence (`scripts/dataverse-bot-probe.mjs`, with a `<org>.crm4.dynamics.com/.de
 | `packages/core/src/auth.ts` | MSAL PKCE, silent refresh, automated Playwright login, token-for-scope |
 | `packages/core/src/copilot.ts` | One-shot WS chat, `decodeJwt`, `MODEL_TONES`, `VARIANTS` |
 | `packages/core/src/session.ts` | Stateful `CopilotSession` (reconnect per turn, reuse ids), SignalR frame handling |
-| `packages/core/src/model.ts` | `ModelSession` — auth + agent + conversation continuity, string-in/stream-out |
+| `packages/core/src/model.ts` | `ModelSession` — auth + agent + conversation continuity, string-in/stream-out; `TurnSession`, what the handler drives |
+| `packages/core/src/backends.ts` | Backends (`chat`, `cowork`, `code`), `M365_BACKENDS`, model IDs with suffixes, measured windows |
+| `packages/core/src/aether.ts` | `AetherSession` — a Cowork or Code conversation on the agent runtime (§14) |
 | `packages/core/src/agent.ts` | Copilot Studio agent create/publish, BAP env discovery |
 | `packages/core/src/schemas.ts` | Zod schemas for SignalR frames & JWT claims |
 | `packages/proxy-lib/src/handler.ts` | OpenAI ↔ M365 translation, `SessionPool`, delta mode, tool-call parsing, one-call-per-turn, empty-response fail-fast |
@@ -857,12 +1129,9 @@ from `m365.cloud.microsoft` (browser devtools → WS frames) and diff against th
 
 ## 13. StreamHub — the new web client's transport (Nov 2026)
 
-`M365_WORK_IQ=0` sends it as the web client does with its Work IQ switch off:
-the paid scenario and no built-in `bizchat-as-gpt-scenario` entry. With Work IQ
-on (the default) M365 searches the user's OneDrive/SharePoint on its own during
-tool turns and may answer from other people's documents (upstream §64 F182).
-
-The new web client (`copilot.cloud.microsoft`) doesn't use Chathub. It talks to
+The new web client (`copilot.cloud.microsoft`) doesn't use Chathub. Not every user gets it: on Nov 23
+2026 some users' client at the same address still sent its turns over Chathub (hypotheses §45 F120).
+The new client talks to
 
 ```
 wss://substrate.svc.cloud.microsoft/m365Copilot/StreamHub/{oid}@{tid}?{query}
@@ -870,7 +1139,15 @@ wss://substrate.svc.cloud.microsoft/m365Copilot/StreamHub/{oid}@{tid}?{query}
 
 with the same SignalR JSON protocol, `0x1E` separators and Sydney token (`access_token=` in the
 query). The proxy sends a turn this way under `M365_TRANSPORT=streamhub` (`getTransport`,
-`session.ts`). Observed upstream 2026-11-11 on a premium account (hypotheses §40).
+`session.ts`), and so does the probe helper `scripts/_probe-chat.mjs`, under the same variable or
+with `transport: "streamhub"`. Observed 2026-11-11 on a premium account; hypotheses §40. A non-premium
+account gets no answer under the `officeweb` scenario on either transport, whatever the model, and is
+served under `OfficeWebIncludedCopilot`, which `M365_SCENARIO` selects for the proxy and the probes
+(hypotheses §49 F145). On Nov 20 2026 every model got `InvalidCopilotLicense` there (§5). Since Nov 23
+a tone without its own licence gate (`Gpt_5_5_Chat`, `magic`) gets a turn that ends `Success` with no
+text and no `errorCode`, on either transport, whose only bot messages are an EarlyProgress one and, on
+Chathub, an empty `ReferencesListComplete` one. A Claude or GPT-6.x tone gets its model refusal, as on
+the included scenario (§5; hypotheses §61 F170).
 
 **Query string** (the client's order): `chatsessionid`, `XRoutingParameterSessionKey` (the user's `oid`:
 a browser can't set the Chathub header), `clientrequestid`, `X-SessionId`, `disableMemory=1` for a
@@ -902,7 +1179,14 @@ Headers: `Origin: https://copilot.cloud.microsoft` and a browser `User-Agent`.
 - `chatStreamRequest` is Chathub's chat argument, reshaped: `conversationId` and `requestId` move in,
   `streamingMode: "ConciseV2"`, `clientInfo.clientPlatform: "ccmcopilot-web"` (also inside `message`),
   `gpts: [{id: "bizchat-as-gpt-scenario", source: "BuiltInAgents"}]`, plus the usual `optionsSets`,
-  `allowedMessageTypes`, `plugins`, `tone`. An unknown tone is rejected as a note (below).
+  `allowedMessageTypes`, `plugins`, `tone`. An unknown tone is rejected as a note (below). A declarative
+  agent in place of the built-in one (a MOS3 `gpts` entry and `threadLevelGptId`, as on Chathub) isn't
+  applied: the turn is answered as plain chat (hypotheses §49 F144).
+- **Work IQ.** That `gpts` entry and the `officeweb` scenario are the web client's Work IQ switch, on by
+  default: M365 then searches the user's work files (OneDrive, SharePoint) on its own and answers from them,
+  `sourceAttributions` naming them. With the switch off the client sends no `gpts`, no connectors, and the
+  `OfficeWebPaidCopilot` scenario, and the search is gone. `M365_WORK_IQ=0` sends the proxy's turns that way
+  (hypotheses §64 F182).
 - Stop: `{"type":"stop","topicId":"/conversations/<cid>","turnId":"<requestId>","requestId":"<requestId>","reason":"ClientRequested"}`
   as an item on stream `"0"`.
 
@@ -910,19 +1194,21 @@ Headers: `Origin: https://copilot.cloud.microsoft` and a browser `User-Agent`.
 
 | item | carries |
 |---|---|
-| `network_info` | the client's IP prefix |
+| `network_info` | the client's IP prefix (none came on Nov 20, hypotheses §49 F141) |
 | `request_pending`, `request_start` | the echoed user message; the turn started |
 | `message_part` | `argument` = what a Chathub `update` invocation carried (below) |
 | `answer_complete` | the answer is done |
-| `request_end` | `outcome.category`: `Success`, or e.g. `InvalidRequest` with `code: "InputTokenLimitExceeded"`, `message`, `error` (the server exception) |
+| `request_end` | `outcome.category`: `Success`, or e.g. `InvalidRequest` with `code: "InputTokenLimitExceeded"`, `message`, `error` (the server exception). A model the account isn't licensed for (§5) ends the turn at `request_end` alone, with no `message_part`: `ForbiddenRequest`, `code: "ClaudeUnavailableForLicense"` or `"PremiumModelUnavailableForLicense"`, the refusal in `message` (hypotheses §49 F146) |
 | `error` | a rejected note: `errorCategory: "InvalidRequest"`, `errorCode: "InvalidNote"` (an unknown tone). No `request_end` follows; the server holds the socket ~120 s, then a type-7 close |
 
 `message_part.argument` shapes:
 - `{messages}`: Progress messages, the user echo, the final snapshot of a short answer
-  (`isLastUpdate`), and an `EndOfRequest` message whose `author` is `null`.
-- `{throttling}`: the message cap. It carried no `metering` in any observed turn (the web client
-  also asks for `MeteringInfo` messages; not tried), so the proxy can't see priority-access
-  allowances on StreamHub.
+  (`isLastUpdate`), and an `EndOfRequest` message whose `author` is `null`. A chain-of-thought message
+  (§6) comes this way, its whole text again each time it grows, and isn't restated at the end of the turn.
+- `{throttling}`: the message cap. It carried no `metering` in any observed turn, under
+  `OfficeWebPaidCopilot` too (the web client also asks for `MeteringInfo` messages; not tried), so the
+  proxy can't read priority-access allowances on StreamHub. The turns still spend the budgets, except
+  `Claude_Auto` turns (§5, *priority access*; hypotheses §62).
 - `{cursor, messages}`: names the message the next deltas extend, and **restates it**, usually as `""`.
 - `{w: "…"}`: a delta — Chathub's `writeAtCursor`, renamed.
 - `{patches, isLastUpdate}`: JSON patches (suggestions, metadata).
@@ -937,6 +1223,99 @@ Every item carries the `requestId` it belongs to; keep to this turn's (the serve
 id as sent).
 
 **Not StreamHub: Cowork and Code.** The web app's Cowork and Code tabs run an agent runtime (Copilot
-Studio): a message is queued over REST and the run streams back as server-sent events. Its agent runs
-tools in Microsoft's cloud, not on your machine, so the proxy doesn't use it.
+Studio): a message is queued over REST and the run streams back as server-sent events. See §14.
 
+---
+
+## 14. The agent runtime — Cowork and Code (Nov 2026)
+
+The web app's Cowork and Code tabs run on an agent runtime (a Copilot Studio "island", `Aether` in its
+scripts). The proxy uses it as two more backends, `cowork` and `code` (`M365_BACKENDS`,
+`packages/core/src/aether.ts`). Observed 2026-11-18/19 on a premium account; hypotheses §48.
+
+**Token.** Scope `6ab48b67-cd74-4ad4-81af-5932984589be/access_as_user`, which the proxy's MSAL client gets
+silently (`getTokenForScope`). Every call sends it as a Bearer with `x-tenant-id` (`tid`) and `x-user-id`
+(`oid`).
+
+**Endpoint.** `GET https://cowork.us-ia888.gateway.prod.island.powerapps.com/v1/routing` returns the
+user's cluster, `{"endpoint": "https://mcsaetherruntime-eus2.us-ia302.gateway.prod.island.powerapps.com",
+"geo": "unitedstates"}`. `M365_AETHER_ENDPOINT` overrides it.
+
+**Headers** on a conversation's calls: `x-cowork-host-type: officeweb:web`, `x-copilot-timezone`,
+`x-request-id`, `x-conversation-id`, `x-container-config`, and for Code `x-container-type: copilot`.
+
+| | Cowork | Code |
+|---|---|---|
+| session key | `<uuid>` | `code-<uuid>` |
+| `conversationId` (header and body) | `<tid>:<oid>:<uuid>` | `code-<uuid>` |
+| `x-container-config` | `renderUi=true;durableArtifactsEnabled=true;acceptLanguage=en-us;model=<id>:copilot`, plus `;reasoningEffort=<level>` when set | `appGenerationEnabled=true;appGenerationConnectorsEnabled=true;model=<id>;reasoningEffort=<level>` (`medium` by default) |
+
+**A turn** is three calls:
+1. `POST /v1/prewarm` with `{}`: 200 `{"status":"accepted"}`. Once per conversation, as the web app does.
+2. `POST /v1/messages` with `{content: [{type: "text", text}, …], conversationId, messageId, queue: true,
+   role: "user"}`: 202 `{id, messageId, conversationId, streamId, status: "accepted"}`. A text item holds
+   at most 1,000,000 characters; longer text goes as several. `id` (`1795113760540-38`) is the message's
+   place in the conversation's event stream.
+3. `GET /v1/subscribe` with `accept: text/event-stream` and `last-event-id` set to that `id`: the events
+   from the message on (from `0-0`, every turn's). CRLF lines; most events carry `id: seq:<n>`; an empty
+   keep-alive comes every 30 s.
+
+The server keeps the conversation: a follow-up sends only its new message, and is cheaper (cached).
+
+| event | `data` |
+|---|---|
+| `session` | the session (no `id:`) |
+| `u`, `q` | the user message; it was queued (`mid`, `eid`) |
+| `rl` | the run: `{st: "started", mid}`, then `{st: "ok"` or `"fail", mid, tc, code, err}`. `tc` counts the runtime agent's own tool calls |
+| `dx` | `{t}`: a text delta, with no `mid` (an earlier run still going streams into the same subscription, so count them only after this message's `rl started`) |
+| `fr` | `{stop, mid: "<messageId>:<n>:<hex>", content}`: an assistant message's final text |
+| `uv` | `{type: "session_stop", id: "<messageId>:…", reason}` |
+| `cq` | `{d, m, t, r}`: a charge, `d` Copilot credits for model `m` on message `r`. `t` is the message ID for the title call and the run's own ID for the model's calls; the run's charge lands within milliseconds of `rl ok`, before or after it |
+| `error` | `{code, err, retry, sev}`, e.g. `engine.v2_refusal` "This request couldn't be completed. Please send your message again." |
+| `uq` | `{b, r, k, rs}`: the monthly entitlement, after `rl` |
+| `ts` | `{tid, tn, d, inp, it}`: the runtime's agent starts a tool call of its own: `tn` the tool (`mcp__core__web_search`, `mcp__core__web_fetch`, `Bash`, …), `d` what it's for (the query, the URL, a command's description), `inp` its JSON input. The proxy sends `tn` (prefix dropped) and `d` to the client as a `reasoning_content` line, from this run's `rl started` on |
+| `tx` | `{tid, tn, dur, ok, d, wr}`: that call ended; `wr` holds a web call's results |
+| `tho` | `{kind: "tool_call", tool}`: just ahead of a `ts` |
+| `ti`, `tk`, `ic`, `tst`, `co`, `ck`, `rh`, `rpc`, `cs`, `up`, `ci`, `cv` | title, task progress, citations and the rest; the proxy ignores them |
+
+**Other calls.** `GET /v1/models`: the catalog, the same for both tabs (`supported_effort_levels`,
+`usage_multiplier`, `llm_health_bucket`). It changes: on Nov 19 2026 it listed eight models in the
+morning and only `opus-5.5`, `opus-5.5-fast` and `sonnet-5.5` by 15:55 ET, and from then a message naming
+a model outside it was refused: `POST /v1/messages` → 400 `{"detail": {"type": "error", "code":
+"MODEL_NOT_IN_CATALOG", "message": "Model 'gpt-6.2-sol:copilot' is not a known catalog entry. …",
+"model": …}}` (hypotheses §48 F137). `GET /v1/entitlement`: `{budget, consumed, remaining}`. `GET
+/v1/tasks`: the sidebar's tasks, both tabs. `GET /v1/tasks/live/detail?sessionId=<key>`: a task's
+`snapshot.costCredits` (all its charges, `costFullyCounted`) and `activeModel`. `DELETE
+/v1/conversations/<key>`: 204, and the task leaves the sidebar (the web app's `tasks.delete`), with only
+the auth headers; with the message's `x-conversation-id` and `x-container-config` too it answered 400 and
+the task stayed (hypotheses §48 F140). There's no temporary mode: every conversation stays listed, in the
+Copilot app's Recent list too, until it's deleted, and an open app keeps listing a deleted one until it
+reloads. Projects: `POST /v1/projects` `{title, instructions, tags}` creates one (its ID a Teams thread ID),
+and `POST /v1/projects/<id>/tasks` `{conversationId}` binds a conversation to it (`DELETE …/tasks/<id>`
+unbinds); a project's tasks leave Recent, but only on the app's next load. `X-Experience-Id` (set at
+creation) takes `tasks` and `cowork`, which the app shows alike. No stop
+call turned up: closing the stream leaves the run going, and the next message queues behind it.
+
+**What a turn holds** (needle probes, one turn each, hypotheses §48 F133): the GPT models answered 2.0M
+characters (~806k tokens), and GPT-6.2 Sol (`gpt-6.2-sol-substrate`) answered 885,233 o200k tokens and
+refused 891,591, on Cowork and Code alike, as GPT-6.2 Astra and Sol Fast refused 891,591 (H48a);
+Opus 5.5 and Sonnet 5.5 answered 1.6M (~645k), and Sonnet 5.5 refused 2.0M with `engine.v2_refusal`.
+Chat's GPT-6.x reads about 272k (§47).
+
+**What a turn costs.** Every turn is charged to the user's Copilot credits, as `cq` events: the model's
+calls, plus a title and follow-up suggestions on a small model (`claude-haiku-5-5`, `gpt-6-luna`), about
+0.005–0.01 each. One line in a new conversation cost 0.04 (Cowork, Sonnet 5.5) to 9.5 (Code, GPT-6.2 Sol),
+a follow-up about 0.4, and a long turn 0.28 (GPT-6.2 Sol) to 1.15 (GPT-6.2 Astra) credits per 1,000
+tokens. The full table is in the README's [Credit usage](../README.md#credit-usage).
+
+**The Code tab's local sessions are a third service.** The Copilot app (`copilotapp.exe`) runs Code
+sessions on the user's own folders ("Local" in its sidebar) through a bundled runtime,
+`…\Copilot\User Data\CopilotCodeTabRuntime\<version>\copilot.exe --server --stdio`: a Copilot CLI build
+started with `COPILOT_OFFLINE=true` and a bring-your-own-key provider, `undocked-byok`
+(`COPILOT_PROVIDER_BASE_URL=https://loki.delve.office.com/api/v1/llmapi`, the OpenAI Responses API, models
+such as `gpt-61-sol` and `gpt-6-astra`), signed in with Entra for audience
+`12f6db80-0741-4a7e-b9c5-b85d737b3a31`. Those sessions are the ones whose picker has a "Long context" switch:
+the runtime records `contextTier: "long_context"` in the session. The proxy's app registration
+(`M365ChatClient`) gets `AADSTS65001` (not consented) for that audience, so the proxy doesn't use them.
+The Code app's own script sends `context_tier` in its session commands; the agent runtime's models list no
+tiers (hypotheses §48 F136).

@@ -1,81 +1,97 @@
-/**
- * Who may talk to the proxy (#93, ported from upstream 9bba755 without the
- * optional API key).
- *
- * The standalone server listened on every interface, answered CORS `*` and asked
- * for nothing, so any page open in the browser — or any machine on the LAN —
- * could spend the signed-in M365 account. Binding to localhost closes the LAN but
- * not the browser: a cross-origin POST still reaches it, and a page that rebinds
- * its own DNS to 127.0.0.1 is *same-origin* to the browser, so no CORS header can
- * stop it. What a page cannot hide is the `Origin` it sends, which is why the
- * policy reads that header and refuses the request outright instead of relying on
- * the browser to enforce anything.
- *
- * Local origins are allowed on purpose: a desktop harness serves its UI from
- * localhost or a custom scheme, and refusing it would break the very client this
- * proxy exists for. Anything claiming to be a web page somewhere else is refused.
- */
+// Who may use the proxy. Anything that reaches the port spends the signed-in
+// M365 account, so the defaults are closed (#93):
+//   - no CORS headers unless M365_CORS_ORIGIN names the allowed origins;
+//   - a request carrying an Origin that isn't allowed is refused outright. A
+//     browser attaches Origin to every cross-origin POST, so this stops a web
+//     page (or a DNS-rebound one, whose Origin is its own host) from driving
+//     the proxy even with a "simple" request CORS never preflights. CLI
+//     clients (pi, openclaw, curl) send no Origin and are unaffected;
+//   - M365_PROXY_KEY (or the contents of M365_PROXY_KEY_FILE), when set, is
+//     required as `Authorization: Bearer <key>` or `x-api-key: <key>` on
+//     everything but /health and preflights.
 
-const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+import { timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
 
-/** Reasons a refused request gives back, in the OpenAI error shape. */
-export const ORIGIN_REFUSED =
-  "This proxy refuses requests that carry a non-local browser Origin. " +
-  "Set M365_CORS_ORIGIN to a comma-separated allowlist (or `*`) to change that.";
+let fileKey: { path: string; key: string | undefined } | null = null;
 
-/** What `M365_CORS_ORIGIN` says: `*` for any origin, a list, or empty for local ones. */
-export function corsAllowlist(
-  raw: string | undefined = process.env.M365_CORS_ORIGIN,
-): "*" | string[] {
-  const value = raw?.trim();
-  if (!value) return [];
-  if (value === "*") return "*";
-  return value
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter(Boolean);
+/** The configured key: M365_PROXY_KEY, else M365_PROXY_KEY_FILE's contents
+ *  (the NixOS module's apiKeyFile, kept out of the store). A file that can't be
+ *  read throws: starting open when a key was asked for would be the wrong failure. */
+export function configuredProxyKey(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const direct = env.M365_PROXY_KEY?.trim();
+  if (direct) return direct;
+  const path = env.M365_PROXY_KEY_FILE?.trim();
+  if (!path) return undefined;
+  if (fileKey?.path !== path) fileKey = { path, key: readFileSync(path, "utf8").trim() || undefined };
+  if (!fileKey.key) throw new Error(`M365_PROXY_KEY_FILE (${path}) is empty`);
+  return fileKey.key;
 }
 
-/** May a request carrying this `Origin` reach the proxy?
- *
- *  No header at all is the normal case: every CLI harness sends none, so it is
- *  allowed. `Origin: null` is refused — that is what a `file://` page and a
- *  sandboxed iframe on a malicious site both send, and the second one is exactly
- *  the attacker this policy exists for.
- */
-export function isAllowedOrigin(
-  origin: string | null | undefined,
-  allowlist: "*" | string[] = corsAllowlist(),
-): boolean {
-  if (!origin) return true;
-  if (allowlist === "*") return true;
-  if (allowlist.includes(origin)) return true;
-  if (origin === "null") return false;
+export type CorsPolicy =
+  | { kind: "none" }
+  | { kind: "any" }
+  | { kind: "list"; origins: ReadonlySet<string> };
 
-  let url: URL;
-  try {
-    url = new URL(origin);
-  } catch {
-    return false; // not an origin at all
-  }
-
-  if (url.protocol === "http:" || url.protocol === "https:") {
-    return LOCAL_HOSTS.has(url.hostname.toLowerCase());
-  }
-  // A custom scheme (tauri://localhost, vscode-webview://…): a page served over
-  // http(s) cannot claim one, so a desktop client's UI can reach us.
-  return true;
+export function corsPolicy(raw: string | undefined = process.env.M365_CORS_ORIGIN): CorsPolicy {
+  const entries = (raw ?? "").split(",").map((s) => s.trim().replace(/\/+$/, "")).filter(Boolean);
+  if (entries.length === 0) return { kind: "none" };
+  if (entries.includes("*")) return { kind: "any" };
+  return { kind: "list", origins: new Set(entries) };
 }
 
-/** CORS headers for an allowed request. The origin is echoed, never `*`, so the
- *  browser only lets through the client that was actually allowed. */
-export function corsHeaders(origin: string | null | undefined): Record<string, string> {
-  if (!origin) return {};
+function originAllowed(policy: CorsPolicy, origin: string): boolean {
+  switch (policy.kind) {
+    case "none": return false;
+    case "any": return true;
+    case "list": return policy.origins.has(origin);
+  }
+}
+
+/** The CORS headers for a request from `origin` (null when it sent none). */
+export function corsHeaders(policy: CorsPolicy, origin: string | null): Record<string, string> {
+  if (origin === null || !originAllowed(policy, origin)) return {};
   return {
-    "Access-Control-Allow-Origin": origin,
-    Vary: "Origin",
+    "Access-Control-Allow-Origin": policy.kind === "any" ? "*" : origin,
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers":
-      "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, x-api-key",
+    ...(policy.kind === "list" ? { Vary: "Origin" } : {}),
   };
+}
+
+export interface AccessRequest {
+  method: string;
+  pathname: string;
+  origin: string | null;
+  authorization: string | null;
+  apiKey: string | null;
+}
+
+export type AccessDecision =
+  | { kind: "allow" }
+  | { kind: "deny"; status: 401 | 403; message: string };
+
+function sameKey(given: string, expected: string): boolean {
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export function checkAccess(
+  req: AccessRequest,
+  policy: CorsPolicy = corsPolicy(),
+  proxyKey: string | undefined = configuredProxyKey(),
+): AccessDecision {
+  if (req.origin !== null && !originAllowed(policy, req.origin)) {
+    return {
+      kind: "deny",
+      status: 403,
+      message: `Origin ${req.origin} is not allowed. Set M365_CORS_ORIGIN to allow browser clients.`,
+    };
+  }
+  if (!proxyKey || req.method === "OPTIONS" || req.pathname === "/health") return { kind: "allow" };
+  const bearer = /^Bearer\s+(.+)$/i.exec(req.authorization ?? "")?.[1]?.trim();
+  const given = bearer ?? req.apiKey?.trim();
+  if (given && sameKey(given, proxyKey)) return { kind: "allow" };
+  return { kind: "deny", status: 401, message: "Missing or wrong API key (M365_PROXY_KEY)." };
 }

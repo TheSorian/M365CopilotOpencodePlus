@@ -20,15 +20,21 @@
 // So: never conclude "dead" from a single scenario, and treat the third state
 // as a property of the CONNECTION, not of the tone.
 //
+// Over StreamHub (M365_TRANSPORT=streamhub) the proxy sends every model under
+// one scenario pair, so there each tone is probed once, under that pair.
+//
 // Usage: M365_NO_INTERACTIVE=1 CHROMIUM_PATH=$(which chromium) node scripts/tone-probe.mjs
-// Cost: 1 message per cell. Opus and Sonnet 5.5 cells spend their scarce
-// priority-access budgets (see docs §15, §26) — drop them from the list when
-// sweeping something else.
+// Cost: 1 message per cell. A full sweep includes priority-metered Opus and
+// Sonnet and credit-billed Astra and Fable; other/unknown tones may also cost.
+// Obtain spending approval and check current pricing before any live probe.
+// Use --only=TONE --included --dry-run to inspect one selection offline.
+// The full sweep has no throttle-stop; 1.5s spacing is not a safe cadence.
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { getToken, decodeJwt, parsePriorityAccessExhaustion } from "../packages/core/dist/index.mjs";
+import { getToken, decodeJwt, getStreamHubScenario, getTransport, parsePriorityAccessExhaustion } from "../packages/core/dist/index.mjs";
 import { oneTurn } from "./_probe-chat.mjs";
+import { isLicenceRefusal } from "./agent-tone-probe.mjs";
 
 const INCLUDED = { scenario: "OfficeWebIncludedCopilot", licenseType: "Starter" };
 const PAID = { scenario: "OfficeWebPaidCopilot", licenseType: "Premium" };
@@ -65,6 +71,14 @@ const TONES = [
   { tone: "Claude_Opus", note: "included scenario: expect DeepLeo + Opus 4.8 on a premium account, the BotConnection apology on a non-premium one", ...INCLUDED },
   { tone: "Claude_Opus", note: "PAID scenario: expect DeepLeo + Opus 5.5 (spends priority access)", ...PAID },
 
+  // Claude_Auto (`claude-auto`, §62), paired too: on the paid scenario it
+  // self-IDs as Opus 5.5, on the included one as a GPT model. Its paid turns
+  // spend Opus's priority-access budget over Chathub, as Claude_Opus's do, and
+  // none over StreamHub, which is why the proxy always sends `claude-auto` over
+  // StreamHub. A non-premium account gets ClaudeUnavailableForLicense.
+  { tone: "Claude_Auto", note: "included scenario: expect DeepLeo + a GPT model by self-ID", ...INCLUDED },
+  { tone: "Claude_Auto", note: "claude-auto — PAID scenario: expect DeepLeo + Opus 5.5 by self-ID (over Chathub spends priority access; over StreamHub doesn't)", ...PAID },
+
   // GPT-6, likewise paired. Entitlement-gated exactly like Opus but NOT
   // separately metered, so these two cells are cheap — they spend one ordinary
   // message each and can stay in a sweep that drops the Opus cells.
@@ -74,10 +88,12 @@ const TONES = [
   // GPT-6 Sol ("GPT 6.0 Sol" in the web client, #23). NOT gated: LIVE on the
   // included scenario on premium and non-premium accounts alike — the
   // included cell is the regression detector if Microsoft gates it. The chat
-  // sibling is accepted too but self-IDs as the GPT-5 chat model, so it isn't
-  // mapped; keep it here to notice if that changes.
+  // sibling is accepted too and unmapped: here it self-IDs as the GPT-5 chat
+  // model, while on the paid scenario and over StreamHub's `officeweb` it
+  // self-IDs as GPT-6 reasoning, and the web client's "GPT-6" item sends it
+  // (§63 F179, F180, H63a). Keep it here to notice if that changes.
   { tone: "Gpt_6_Sol_Reasoning", note: "gpt-6-sol — included scenario: expect DeepLeo on every account", ...INCLUDED },
-  { tone: "Gpt_6_Sol_Chat", note: "unmapped: self-IDs as the GPT-5 chat model", ...INCLUDED },
+  { tone: "Gpt_6_Sol_Chat", note: "unmapped: self-IDs as the GPT-5 chat model here, as GPT-6 reasoning on the paid scenario", ...INCLUDED },
 
   // GPT-6.1 Sol ("GPT-6.1 Sol" in the web client, §27). Same shape as GPT-6
   // Sol: LIVE on the included scenario on every account. The paid scenario
@@ -85,22 +101,82 @@ const TONES = [
   // budget (40/day, 75/week), so there's no paid cell here.
   { tone: "Gpt_61_Sol_Reasoning", note: "gpt-6.1-sol — included scenario: expect DeepLeo on every account", ...INCLUDED },
 
+  // GPT-6.2 Sol and GPT-6.2 Astra (web client, 2026-11-17, §45): LIVE on the
+  // included scenario, where they're routed; the paid scenario carries their
+  // GPT62SolQuery / GPT62AstraQuery budgets, so no paid cell. GPT-6 Astra is
+  // gated like GPT-6: the BotConnection apology on included, served on paid.
+  // GPT-6.2 Astra and Fable turns report a charge to the user's Copilot credits
+  // over StreamHub; GPT-6 Astra is a credits model too (MC1519122).
+  { tone: "Gpt_62_Sol_Reasoning", note: "gpt-6.2-sol — included scenario: expect DeepLeo", ...INCLUDED },
+  { tone: "Gpt_62_Astra_Reasoning", note: "gpt-6.2-astra — included scenario: expect DeepLeo (uses credits)", ...INCLUDED },
+  { tone: "Gpt_6_Astra_Reasoning", note: "included scenario: expect the BotConnection apology", ...INCLUDED },
+  { tone: "Gpt_6_Astra_Reasoning", note: "gpt-6-astra — PAID scenario: expect DeepLeo (uses credits)", ...PAID },
+
   // Claude_Fable: present in the real web client's tone list (§12.6 decompile)
-  // alongside Claude_Sonnet, so it is a registered route rather than a guess.
-  // It is accepted here and answers — but it self-identifies as GPT-5, not as
-  // Fable, which is the same "answers, therefore it works" trap §12.15 warns
-  // about one level up: the tone resolves to *a* model, just not the named one.
-  // Best current reading is that the real Fable route is gated on the Frontier
-  // program and an unentitled account is quietly served the house model. That
-  // is why Fable is deliberately NOT in MODEL_TONES — advertising it would ship
-  // a model ID that lies about what answers. Probed on both entitlements to see
-  // whether the paid scenario is the gate (as it is for Opus) or whether the
-  // gate is program membership, which no scenario string can fake.
-  { tone: "Claude_Fable", note: "self-IDs as GPT-5, not Fable — likely Frontier-gated", ...INCLUDED },
-  { tone: "Claude_Fable", note: "PAID scenario: does the entitlement move it?", ...PAID },
+  // alongside Claude_Sonnet. It self-identified as GPT-5 for months (§10), so it
+  // stayed out of MODEL_TONES; it serves Fable 5.1 now and is mapped as
+  // claude-fable (§45 F122). Self-ID no longer names the model on any route, so
+  // check the family by training cutoff instead: Fable says June 2026, GPT-5.5
+  // June 2024. Both scenarios serve it.
+  { tone: "Claude_Fable", note: "claude-fable — included scenario: expect DeepLeo (uses credits)", ...INCLUDED },
+  { tone: "Claude_Fable", note: "PAID scenario: serves too", ...PAID },
+
+  // Tones the web picker's JSON or the web client's tone enum name, or that the
+  // picker's "GPT-5.6 Sol" labels suggest (H-SOL56), and that the proxy doesn't
+  // map. A `pong` reply doesn't say which model answered, so a LIVE cell here is
+  // a lead, not a model; check the first-party picker data too (§27 H27a).
+  { tone: "Gpt_6_Astra", note: "unmapped: the bare name; gpt-6-astra is `Gpt_6_Astra_Reasoning`", ...INCLUDED },
+  { tone: "Grok_Auto", note: "unmapped: in the web client's tone enum", ...INCLUDED },
+  { tone: "Grok_Reasoning", note: "unmapped: in the web client's tone enum", ...INCLUDED },
+  { tone: "Muse_Spark", note: "unmapped: in the web client's tone enum", ...INCLUDED },
+  { tone: "Gpt_5_2_Auto", note: "unmapped: in the web client's tone enum", ...INCLUDED },
+  { tone: "Chat", note: "the web client's \"Quick response\" item (§63 F179); `Gpt_Chat` is REJECTED (§19 F34)", ...INCLUDED },
+  { tone: "Reasoning", note: "the web client's \"Think deeper\" item (§63 F179); `Gpt_Reasoning` is REJECTED (§19 F34)", ...INCLUDED },
+  // Guessed names for the picker's "GPT-5.6 Sol" items, which the web client's
+  // selector data maps to Gpt_5_6_Chat / Gpt_5_6_Reasoning (H-SOL56, confirmed
+  // 2026-11-23, §63 F179). A guess that comes back LIVE would be news.
+  { tone: "Gpt_56_Sol_Chat", note: "guess for GPT-5.6 Sol Quick response: expect REJECTED", ...INCLUDED },
+  { tone: "Gpt_56_Sol_Reasoning", note: "guess for GPT-5.6 Sol Think deeper: expect REJECTED", ...INCLUDED },
+  { tone: "Gpt_5_6_Sol_Chat", note: "guess for GPT-5.6 Sol Quick response: expect REJECTED", ...INCLUDED },
+  { tone: "Gpt_5_6_Sol_Reasoning", note: "guess for GPT-5.6 Sol Think deeper: expect REJECTED", ...INCLUDED },
+  { tone: "Gpt_56_Sol", note: "guess: expect REJECTED", ...INCLUDED },
+  { tone: "Gpt_5_6_Sol", note: "guess: expect REJECTED", ...INCLUDED },
+  { tone: "Gpt_56_Sol_Quick", note: "guess: expect REJECTED", ...INCLUDED },
 
   { tone: "Definitely_Not_A_Real_Tone_XYZ", note: "CONTROL: invalid" },
 ];
+
+// The cells above pin Chathub's scenarios, under which one tone reaches
+// different models, or none. Over StreamHub the proxy sends every model under
+// one pair (getStreamHubScenario: `officeweb` + `Premium`, hypotheses §40 F108;
+// M365_SCENARIO / M365_LICENSE_TYPE change it, as for the proxy), so there each
+// tone is one cell, under that pair, with the notes of its cells.
+const args = process.argv.slice(2);
+const only = args.find((arg) => arg.startsWith("--only="))?.slice(7);
+if (args.length && (!only || !args.includes("--included") || args.some((arg) => !arg.startsWith("--only=") && arg !== "--included" && arg !== "--dry-run") || args.filter((arg) => arg.startsWith("--only=")).length !== 1)) {
+  throw new Error("Use --only=TONE --included [--dry-run]");
+}
+const TRANSPORT = getTransport();
+if (only && TRANSPORT === "streamhub") throw new Error("Selected included cell requires Chathub; unset M365_TRANSPORT");
+let CELLS = TRANSPORT === "streamhub" ? oneCellPerTone(TONES, getStreamHubScenario()) : TONES;
+if (only) {
+  CELLS = CELLS.filter((cell) => cell.tone === only && (cell.scenario ?? INCLUDED.scenario) === INCLUDED.scenario)
+    .map((cell) => ({ ...cell, ...INCLUDED }));
+  if (CELLS.length !== 1) throw new Error("Expected exactly one included cell");
+}
+if (args.includes("--dry-run")) {
+  console.log(JSON.stringify(CELLS, null, 2));
+  process.exit(0);
+}
+
+function oneCellPerTone(cells, route) {
+  const byTone = new Map();
+  for (const { tone, note } of cells) {
+    const prev = byTone.get(tone);
+    byTone.set(tone, { tone, note: prev ? `${prev.note} / ${note}` : note, ...route });
+  }
+  return [...byTone.values()];
+}
 
 const TS = new Date().toISOString().replace(/[:.]/g, "-");
 const OUT = join(process.cwd(), "scripts", "tone-out", TS);
@@ -112,6 +188,13 @@ const claims = decodeJwt(token);
 /** Live / rejected / registered-but-dead — never infer from "no error" alone. */
 function verdict(r) {
   if (r.error) return "REJECTED";
+  // The account isn't licensed for the cell's scenario (`InvalidCopilotLicense`:
+  // a paid or `officeweb` cell on a non-premium account) or for the tone's model
+  // (`ClaudeUnavailableForLicense`, `PremiumModelUnavailableForLicense`, on either
+  // transport): about the account, not the tone. Before the BotConnection check,
+  // which Chathub's scenario refusal would match (hypotheses §49 F145, F146).
+  // agent-tone-probe's rule, tested in probe-chat.test.mjs.
+  if (isLicenceRefusal(r.result)) return "UNLICENSED";
   const text = (r.fullText || "").trim();
   if (!text) return "EMPTY";
   if (parsePriorityAccessExhaustion(text)) return "QUOTA_EXHAUSTED";
@@ -121,17 +204,18 @@ function verdict(r) {
 }
 
 const results = [];
-for (const cell of TONES) {
+for (const cell of CELLS) {
   const scenario = cell.scenario ?? INCLUDED.scenario;
   const licenseType = cell.licenseType ?? INCLUDED.licenseType;
   const r = await oneTurn({
-    token, claims, agentId: null, tone: cell.tone, scenario, licenseType, timeoutMs: 60000,
+    token, claims, agentId: null, transport: TRANSPORT, tone: cell.tone, scenario, licenseType, timeoutMs: 60000,
     text: `Reply with exactly the single word: pong`,
   });
   const row = {
     tone: cell.tone,
     scenario,
     licenseType,
+    transport: r.transport,
     note: cell.note,
     verdict: verdict(r),
     gotContent: (r.fullText || "").trim().length > 0,
@@ -139,15 +223,20 @@ for (const cell of TONES) {
     contentOrigin: r.contentOrigin,
     disengaged: r.disengaged,
     error: r.error,
+    // The turn's outcome (Chathub's final `result`, StreamHub's `request_end`) and,
+    // over StreamHub, any `billing_info` items (hypotheses §45 F122 saw them on the
+    // credit-billed models, §49 F143 on none).
+    result: r.result,
+    billing: r.billing,
     elapsedMs: r.elapsedMs,
   };
   results.push(row);
-  console.log(`[tone] ${cell.tone.padEnd(32)} ${scenario.padEnd(25)} ${row.verdict.padEnd(20)} origin=${String(r.contentOrigin)} ${r.elapsedMs}ms ${r.error ? "ERR=" + r.error : ""} reply=${JSON.stringify(row.reply)}`);
+  console.log(`[tone] ${cell.tone.padEnd(32)} ${scenario.padEnd(25)} ${row.verdict.padEnd(20)} transport=${r.transport} origin=${String(r.contentOrigin)}${r.result && r.result.value !== "Success" ? ` result=${r.result.value}${r.result.errorCode ? `/${r.result.errorCode}` : ""}` : ""}${r.billing.length ? ` billing=${r.billing.map((b) => b.status).join(",")}` : ""} ${r.elapsedMs}ms ${r.error ? "ERR=" + r.error : ""} reply=${JSON.stringify(row.reply)}`);
   await new Promise((res) => setTimeout(res, 1500)); // gentle spacing
 }
 
 writeFileSync(join(OUT, "results.json"), JSON.stringify(results, null, 2));
-console.log(`\n[tone] === VERDICT ===`);
+console.log(`\n[tone] === VERDICT (transport=${[...new Set(results.map((r) => r.transport))].join("+")}) ===`);
 const control = results.find((r) => r.tone.includes("Definitely_Not"));
 console.log(`[tone] control (invalid tone): content=${control?.gotContent} error=${control?.error} → ${control?.gotContent ? "server SILENTLY FALLS BACK (can't distinguish fallback from real)" : "server REJECTS unknown tones (so content = a real tone)"}`);
 for (const r of results) {
@@ -160,6 +249,16 @@ for (const tone of new Set(results.map((r) => r.tone))) {
   if (cells.length > 1 && new Set(cells.map((c) => c.verdict)).size > 1) {
     console.log(`[tone] SCENARIO-SENSITIVE: ${tone} → ${cells.map((c) => `${c.scenario}=${c.verdict}`).join(", ")}`);
   }
+}
+const unlicensed = results.filter((r) => r.verdict === "UNLICENSED");
+const scenarioRefused = [...new Set(unlicensed.filter((r) => r.result?.errorCode === "InvalidCopilotLicense").map((r) => r.scenario))];
+const modelRefused = unlicensed.filter((r) => r.result?.errorCode !== "InvalidCopilotLicense");
+if (scenarioRefused.length) {
+  console.log(`[tone] UNLICENSED: this account can't use ${scenarioRefused.join(", ")} (InvalidCopilotLicense); those cells say nothing about the tone.` +
+    `${TRANSPORT === "streamhub" ? " Over StreamHub, M365_SCENARIO=OfficeWebIncludedCopilot sends the included scenario." : ""}`);
+}
+if (modelRefused.length) {
+  console.log(`[tone] UNLICENSED: this account's licence doesn't cover ${modelRefused.map((r) => `${r.tone} (${r.result.errorCode})`).join(", ")}.`);
 }
 console.log(`[tone] NOTE: a non-empty reply is not proof — only contentOrigin "DeepLeo" is (§12.15).`);
 console.log(`[tone] out: ${OUT}`);

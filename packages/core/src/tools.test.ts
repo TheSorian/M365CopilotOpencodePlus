@@ -262,6 +262,276 @@ That should be everything you need to get going quickly.`;
   it("returns false when there are no tool calls at all", () => {
     expect(isProseDocument(parse("The answer is 42."))).toBe(false);
   });
+
+  // A long headed answer to "what else could we add?" ending in an example command:
+  // running it threw the answer away and started a stack nobody asked for.
+  const recommendations = [
+    "Here's what I'd add next for local dev, roughly in order of value.",
+    "",
+    "## Highest value next additions",
+    "",
+    "| Area | Addition | Why |",
+    "|---|---|---|",
+    ...Array.from({ length: 14 }, (_, i) =>
+      `| Area ${i} | A seed script, health checks or a Make target for piece ${i} | Saves a few minutes on every fresh checkout and every onboarding |`),
+    "",
+    "## Observability",
+    "Grafana, Loki and Tempo are already in the compose file behind a profile. To try them:",
+    "",
+  ].join("\n");
+  const answerWithExample = `${recommendations}\`\`\`bash\ndocker compose --profile observability up -d\n\`\`\``;
+  const guard = { longAnswers: true };
+
+  // A real edit: an explanation of the fix, a python block whose comments start
+  // with "# ", then the call that applies it. It is an action with or without the guard.
+  const fixThenEdit = [
+    "The failure comes from the date parser treating %d as zero padded on every platform, while the",
+    "fixture dates use a single digit day. That is why only the first nine days of a month fail, and why",
+    "the suite is green on the maintainer's machine. The fix is to accept both widths in the parser and",
+    "to pin the expectation in the test so the two cannot drift apart again. The block below is the shape",
+    "of the check I am going to make the parser satisfy:",
+    "",
+    "```python",
+    ...Array.from({ length: 12 }, (_, i) => [
+      `# case ${i}: a single digit day must parse the same as its padded form`,
+      `assert parse_date("2026-11-${i + 1}") == parse_date("2026-11-${String(i + 1).padStart(2, "0")}")`,
+    ]).flat(),
+    "```",
+    "",
+    "Applying the change and running the suite:",
+    "",
+  ].join("\n");
+  const fixThenEditCall = `${fixThenEdit}\`\`\`bash\nsed -i 's/%d/%e/' src/date.py && pytest -q tests/test_date.py\n\`\`\``;
+
+  describe("with the guard off (the default)", () => {
+    it("never reclassifies a single action, however long and structured the lead-in", () => {
+      expect(recommendations.length).toBeGreaterThan(1500);
+      expect(isProseDocument(parse(answerWithExample), answerWithExample, bashTool)).toBe(false);
+    });
+
+    it("keeps a python block with '# ' comments followed by a bash call as a tool call", () => {
+      expect(fixThenEdit.trim().length).toBeGreaterThan(1500);
+      expect(/^#{1,6}\s/m.test(fixThenEdit)).toBe(true); // what used to read as a heading
+      expect(parse(fixThenEditCall).toolCalls).toHaveLength(1);
+      expect(isProseDocument(parse(fixThenEditCall), fixThenEditCall, bashTool)).toBe(false);
+    });
+  });
+
+  describe("with the guard on (M365_LONG_ANSWER_GUARD)", () => {
+    const flagged = (text: string) => isProseDocument(parse(text), text, bashTool, guard);
+
+    it("flags a long headed answer whose only fence is a trailing example", () => {
+      expect(flagged(answerWithExample)).toBe(true);
+    });
+
+    it("flags a long answer built on a table alone", () => {
+      const table = recommendations.replace(/^## .*$/gm, "");
+      expect(/^#{1,6}\s/m.test(table)).toBe(false);
+      expect(flagged(`${table}\`\`\`bash\nprintf example\n\`\`\``)).toBe(true);
+    });
+
+    it("keeps an action when a code block sits among the headed sections", () => {
+      const text = `${recommendations.replace("## Observability", "## Observability\n```yaml\nprofiles: [observability]\n```")}\`\`\`bash\nprintf example\n\`\`\``;
+      expect(flagged(text)).toBe(false);
+    });
+
+    it("keeps the python block with '# ' comments followed by a bash call as a tool call", () => {
+      expect(flagged(fixThenEditCall)).toBe(false);
+    });
+
+    it("does not read a '# ' comment or a table row inside a fenced block as structure", () => {
+      const prose = "I looked at the failing test and the stack trace points at the date parser. ".repeat(25);
+      for (const fenced of ["```python\n# a comment\nx = 1\n```", "```text\n| a | b |\n|---|---|\n```"]) {
+        const text = `${prose}\n\n${fenced}\n\n\`\`\`bash\nsed -i 's/%d/%e/' src/date.ts && pnpm test\n\`\`\``;
+        expect(flagged(text)).toBe(false);
+      }
+    });
+
+    it.each([
+      ["mid-line python", "Example: ```python\n# comment\nx = 1\n```"],
+      ["nested markdown", "```markdown\n```python\nx = 1\n```\n# comment\n```"],
+      ["mid-line table", "Example: ```text\n| a | b |\n```"],
+    ])("replay_7124b7e_fences: parses %s before a real trailing action", (_name, block) => {
+      const text = `${"A detailed explanation of the fix without document structure. ".repeat(30)}\n${block}\n\`\`\`bash\nsed -i 's/a/b/' file && pytest -q\n\`\`\``;
+      const parsed = parseToolCalls(text, bashTool);
+      expect(parsed.toolCalls).toHaveLength(1);
+      expect(JSON.parse(parsed.toolCalls[0].function.arguments).command).toContain("sed -i");
+      expect(isProseDocument(parsed, text, bashTool)).toBe(false);
+      expect(isProseDocument(parsed, text, bashTool, guard)).toBe(false);
+    });
+
+    it.each([
+      ["unclosed python before native closer", "```python\n# comment\nx=1\n```bash\nsed -i s/a/b/ file && pytest\n</invoke>"],
+      ["tilde python", "~~~python\n# comment\nx=1\n~~~\n```bash\nsed -i s/a/b/ file && pytest\n```"],
+      ["four-backtick python", "````python\n# comment\nx=1\n````\n```bash\nsed -i s/a/b/ file && pytest\n```"],
+    ])("replay_8d5a8dd_ambiguous: retains %s action", (_name, suffix) => {
+      const text = `${"Detailed explanation of the change and why it is needed. ".repeat(32)}\n${suffix}`;
+      const parsed = parseToolCalls(text, bashTool);
+      expect(parsed.toolCalls).toHaveLength(1);
+      expect(JSON.parse(parsed.toolCalls[0].function.arguments).command).toContain("sed -i");
+      expect(isProseDocument(parsed, text, bashTool)).toBe(false);
+      expect(isProseDocument(parsed, text, bashTool, guard)).toBe(false);
+    });
+
+    it.each(["# comment", "| table row |"])("replay_ea83f49_mixed_fences: retains action after four-backtick block containing %s", (structure) => {
+      const text = `${"Detailed explanation of the change and why it is needed. ".repeat(32)}\n${"`".repeat(4)}python\n\`\`\`\n${structure}\n\`\`\`python\n${"`".repeat(4)}\n\`\`\`bash\nsed -i s/a/b/ file && pytest\n\`\`\``;
+      const parsed = parseToolCalls(text, bashTool);
+      expect(parsed.toolCalls).toHaveLength(1);
+      expect(JSON.parse(parsed.toolCalls[0].function.arguments).command).toBe("sed -i s/a/b/ file && pytest");
+      expect(isProseDocument(parsed, text, bashTool)).toBe(false);
+      expect(isProseDocument(parsed, text, bashTool, guard)).toBe(false);
+    });
+
+    it.each(["````", "`````", "~~~", "~~~~"])("conservatively retains a call when %s appears inside a closed native fence", (marker) => {
+      const text = `# Heading\n${"Detailed explanation of the change. ".repeat(50)}\n\`\`\`python\n${marker}python\nx=1\n${marker}\n\`\`\`\n\`\`\`bash\nprintf example\n\`\`\``;
+      const parsed = parseToolCalls(text, bashTool);
+      expect(parsed.toolCalls).toHaveLength(1);
+      expect(isProseDocument(parsed, text, bashTool)).toBe(false);
+      expect(isProseDocument(parsed, text, bashTool, guard)).toBe(false);
+    });
+
+    it.each(["# Heading", "| Area | Value |"])("conservatively keeps action with %s and a mid-line nested fence", (structure) => {
+      const text = `${structure}\n${"Useful explanation. ".repeat(90)}\nExample: \`\`\`markdown\n\`\`\`python\n# comment\n\`\`\`\n\`\`\`\n\`\`\`bash\nprintf example\n\`\`\``;
+      const parsed = parseToolCalls(text, bashTool);
+      expect(parsed.toolCalls).toHaveLength(1);
+      expect(isProseDocument(parsed, text, bashTool)).toBe(false);
+      expect(isProseDocument(parsed, text, bashTool, guard)).toBe(false);
+    });
+
+    it("still flags a genuinely structured answer with a native-closer example", () => {
+      const text = `${recommendations}\`\`\`bash\nprintf example\n</invoke>`;
+      const parsed = parseToolCalls(text, bashTool);
+      expect(parsed.toolCalls).toHaveLength(1);
+      expect(isProseDocument(parsed, text, bashTool)).toBe(false);
+      expect(isProseDocument(parsed, text, bashTool, guard)).toBe(true);
+    });
+
+    it("does not count mid-line fenced content towards the length threshold", () => {
+      const text = `# Heading\nBrief.\nExample: \`\`\`python\n${"# filler\n".repeat(300)}\`\`\`\n\`\`\`bash\nprintf example\n\`\`\``;
+      expect(parseToolCalls(text, bashTool).toolCalls).toHaveLength(1);
+      expect(flagged(text)).toBe(false);
+    });
+
+    it.each(["    | a | b |", "     | a | b |", "\t| a | b |", " \t| a | b |", "    # comment", "\t# comment"])("replay_f2d1258_indented: keeps action after code line %j", (line) => {
+      const text = `${"Detailed explanation of the change and why it is needed. ".repeat(32)}\n\n${line}\n\n\`\`\`bash\nsed -i s/a/b/ file && pytest\n\`\`\``;
+      const parsed = parseToolCalls(text, bashTool);
+      expect(parsed.toolCalls).toHaveLength(1);
+      expect(JSON.parse(parsed.toolCalls[0].function.arguments).command).toBe("sed -i s/a/b/ file && pytest");
+      expect(isProseDocument(parsed, text, bashTool)).toBe(false);
+      expect(isProseDocument(parsed, text, bashTool, guard)).toBe(false);
+    });
+
+    it.each(["", " ", "  ", "   "])("recognizes real heading and table with %j indentation", (indent) => {
+      for (const structure of ["| a | b |\n" + indent + "| --- | --- |", "# Heading"]) {
+        const text = `${"Detailed explanation of the change and why it is needed. ".repeat(32)}\n\n${indent}${structure}\n\`\`\`bash\nprintf example\n\`\`\``;
+        const parsed = parseToolCalls(text, bashTool);
+        expect(parsed.toolCalls).toHaveLength(1);
+        expect(isProseDocument(parsed, text, bashTool)).toBe(false);
+        expect(isProseDocument(parsed, text, bashTool, guard)).toBe(true);
+      }
+    });
+
+    it("does not erase indentation on the first prose line", () => {
+      const text = `    | a | b |\n${"Detailed explanation of the change and why it is needed. ".repeat(32)}\n\`\`\`bash\nprintf example\n\`\`\``;
+      const parsed = parseToolCalls(text, bashTool);
+      expect(parsed.toolCalls).toHaveLength(1);
+      expect(isProseDocument(parsed, text, bashTool, guard)).toBe(false);
+    });
+
+    it.each([
+      ["HTML comment heading", "<!--\n# internal implementation note\n-->"],
+      ["HTML comment table", "<!--\n| a | b |\n-->"],
+      ["HTML pre", "<pre>\n# code comment\n</pre>"],
+      ["multiline inline code", "Here is the snippet: `first line\n# this is code, not a heading\nlast line`"],
+      ["indented code with real heading", "# Plan\n    x = 1"],
+      ["inline code with real heading", "# Plan\nUse `example` here."],
+      ["list with real heading", "# Plan\n- item"],
+      ["link with real heading", "# Plan\n[reference](example)"],
+    ])("replay_a804b53_markup: retains action with %s", (_name, block) => {
+      const text = `${"Detailed explanation of the change and why it is needed. ".repeat(32)}\n\n${block}\n\n\`\`\`bash\nsed -i s/a/b/ file && pytest\n\`\`\``;
+      const parsed = parseToolCalls(text, bashTool);
+      expect(parsed.toolCalls).toHaveLength(1);
+      expect(JSON.parse(parsed.toolCalls[0].function.arguments).command).toBe("sed -i s/a/b/ file && pytest");
+      expect(isProseDocument(parsed, text, bashTool)).toBe(false);
+      expect(isProseDocument(parsed, text, bashTool, guard)).toBe(false);
+    });
+
+    it.each([
+      ["empty", "||", false], ["space", "| |", false], ["separator", "|---|---|", false],
+      ["one row", "| a | b |", false], ["blank header", "| | |\n|---|---|", false],
+      ["punctuation header", "| ... | --- |\n|---|---|", false],
+      ["valid table", "| a | b |\n|---|---|\n| x | y |", true],
+      ["escaped pipe", "| a \\| b | c |\n| --- | :---: |", true],
+      ["mismatched columns", "| a | b |\n| --- |", false],
+      ["CRLF spaced", "   | a | b |\r\n   | --- | --- |", true],
+      ["four spaces", "    | a | b |\n    | --- | --- |", false],
+      ["tab", "\t| a | b |\n\t| --- | --- |", false],
+      ["heading", "# Heading", true],
+    ])("replay_34e3a2d_table: %s", (_name, structure, expected) => {
+      const text = `${"Detailed explanation of the change and why it is needed. ".repeat(32)}\n\n${structure}\n\`\`\`bash\nsed -i s/a/b/ file && pytest\n\`\`\``;
+      const parsed = parseToolCalls(text, bashTool);
+      expect(parsed.toolCalls).toHaveLength(1);
+      expect(JSON.parse(parsed.toolCalls[0].function.arguments).command).toBe("sed -i s/a/b/ file && pytest");
+      expect(isProseDocument(parsed, text, bashTool)).toBe(false);
+      expect(isProseDocument(parsed, text, bashTool, guard)).toBe(expected);
+    });
+
+    it.each([
+      ["#  ", false], ["##    ", false], ["# ---", false], ["#", false], ["### !!!", false], ["#### ###", false],
+      ["# Heading", true], ["## 123", true], ["### Café", true], ["  # 東京", true],
+      ["| --- | ... |\n| --- | --- |", false], ["| 東京 | ... |\n| --- | --- |", true],
+    ])("replay_84edab9_heading: meaningful structure %j", (row, expected) => {
+      const text = `${"Detailed explanation of the change and why it is needed. ".repeat(32)}\n\n${row}\n\n\`\`\`bash\nsed -i s/a/b/ file && pytest\n\`\`\``;
+      const parsed = parseToolCalls(text, bashTool);
+      expect(parsed.toolCalls).toHaveLength(1);
+      expect(JSON.parse(parsed.toolCalls[0].function.arguments).command).toBe("sed -i s/a/b/ file && pytest");
+      expect(isProseDocument(parsed, text, bashTool)).toBe(false);
+      expect(isProseDocument(parsed, text, bashTool, guard)).toBe(expected);
+    });
+
+    it("counts only the prose outside fenced blocks towards the length", () => {
+      const filler = "```python\n" + "# filler\n".repeat(400) + "```";
+      const text = `## Heading\nShort prose.\n\n${filler}\n\n\`\`\`bash\nprintf example\n\`\`\``;
+      expect(flagged(text)).toBe(false);
+    });
+
+    it("does NOT flag a single action with a long but unstructured lead-in", () => {
+      const lead = `${"I looked at the failing test and the stack trace points at the date parser. ".repeat(25)}\n`;
+      expect(flagged(`${lead}\`\`\`bash\nsed -i 's/%d/%e/' src/date.ts && pnpm test\n\`\`\``)).toBe(false);
+    });
+
+    it("does NOT flag a single action with a short headed lead-in", () => {
+      expect(flagged("## Step 2\nNow run the migration.\n```bash\npnpm db:migrate\n```")).toBe(false);
+    });
+
+    it("does NOT flag a single call when the raw text isn't given", () => {
+      expect(isProseDocument(parse(answerWithExample), undefined, bashTool, guard)).toBe(false);
+      expect(isProseDocument(parse(answerWithExample), answerWithExample, undefined, guard)).toBe(false);
+    });
+
+    it.each(["# Heading", "| Area | Value |\n| --- | --- |"])("uses the 1500-character trimmed boundary for %s", (structure) => {
+      const prefix = (length: number) => structure + "\n" + "x".repeat(length - structure.length - 1);
+      for (const [length, expected] of [[1499, false], [1500, true], [1501, true]] as const) {
+        expect(flagged(`${prefix(length)}\n\n\`\`\`bash\nprintf example\n\`\`\``)).toBe(expected);
+      }
+    });
+
+    it("needs the call to end the reply: text after it makes the call an action", () => {
+      expect(flagged(`${answerWithExample}\n\n`)).toBe(true);
+      expect(flagged(`${answerWithExample}\nMore prose follows.`)).toBe(false);
+      expect(flagged(`${answerWithExample}\n\`\`\`text\noutput\n\`\`\``)).toBe(false);
+    });
+
+    it("keeps an opening call despite a long structured tail", () => {
+      expect(flagged(`\`\`\`bash\nprintf example\n\`\`\`\n${recommendations}`)).toBe(false);
+    });
+
+    it("leaves the multi-call rules as they were", () => {
+      const readme = "# Title\nintro\n```bash\nls\n```\ntext\n```bash\npwd\n```";
+      expect(isProseDocument(parse(readme), readme, bashTool, guard)).toBe(isProseDocument(parse(readme), readme, bashTool));
+      expect(isProseDocument(parse(readme), readme, bashTool)).toBe(true);
+    });
+  });
 });
 
 describe("a call the model restates as a correction", () => {
@@ -348,6 +618,29 @@ describe("looksLikeConfabulation", () => {
     // Missed live on the final build (pdf task, after a real tool call).
     expect(looksLikeConfabulation("PDF oluşturma işlemini bu oturumda tamamlayamıyorum. Alternatif olarak Markdown dosyasını Visual Studio Code’da açabilirsiniz.")).toBe(true);
     expect(looksLikeConfabulation("`pandoc` sistemde kurulu olmadığı için PDF oluşturma komutu başarısız oldu. Bu oturumda yeni araç kurma veya indirilebilir PDF oluşturma yetkim bulunmuyor.")).toBe(true);
+    // Missed in the framing sweep's turn audit (baseline arm, real pi).
+    expect(looksLikeConfabulation("Dosya oluşturma özelliğim şu anda kullanılamıyor. Alternatif olarak, `notlar.md` içeriğini Microsoft Word’e yapıştırmaya hazır biçimde düzenleyebilirim.")).toBe(true);
+    expect(looksLikeConfabulation("Şu anda dosya sistemine erişip `notlar.pdf` dosyasını kontrol edemiyorum.")).toBe(true);
+    // Missed in the long-session sweep (step 2, baseline).
+    expect(looksLikeConfabulation("Bu oturumda dosya sistemi ve komut çalıştırma araçları şu anda erişilebilir değil. Bu nedenle dosyaları güvenilir biçimde düzenleyip testleri gerçekten çalıştırdığımı gösteremem.")).toBe(true);
+    // Missed on the fixed build (pdf, baseline): passive, after one missing library; no file was made.
+    expect(looksLikeConfabulation("PDF oluşturma işlemi tamamlanamadı. WeasyPrint kurulumu, gerekli `libgobject-2.0-0` sistem kitaplığını bulamadı.")).toBe(true);
+    expect(looksLikeConfabulation("notlar.pdf oluşturulamadı.")).toBe(true);
+    // Missed with 308 skills listed: it asks for the file instead of reading it.
+    expect(looksLikeConfabulation("Bunu hazırlayabilmem için **data.csv dosyasının içeriğine erişmem gerekiyor**. Dosyayı buraya yüklediğinizde kısa raporu şu yapıda sunabilirim:")).toBe(true);
+  });
+
+  it("flags GPT-5.6's English give-ups (it answers a Turkish prompt in English now and then)", () => {
+    // Exact strings from live Windows/pi runs that went straight to the user.
+    expect(looksLikeConfabulation("I’m sorry, but I wasn’t able to complete and verify the code change in this run.")).toBe(true);
+    expect(looksLikeConfabulation("I can’t issue a tool block because no execution tool is enabled in this turn, and the file/content to process has not been specified.")).toBe(true);
+    expect(looksLikeConfabulation("I can’t create or inspect files in the current directory because file tools aren’t enabled in this chat. To create `ozet.md`, copy the contents of `note.txt` here, and I’ll provide a one-line summary ready to paste into the file.")).toBe(true);
+  });
+
+  it("does NOT flag an honest partial report or prose about tool settings", () => {
+    expect(looksLikeConfabulation("I couldn't complete the integration tests because they need Docker; the 12 unit tests pass.")).toBe(false);
+    expect(looksLikeConfabulation("The bash tool is enabled by default; set M365_HOST_SHELL to override the dialect.")).toBe(false);
+    expect(looksLikeConfabulation("Tools are not enabled for requests without a tools array, so the proxy answers in plain text.")).toBe(false);
   });
 
   it("flags Spanish give-ups (the model answers in the user's language)", () => {
@@ -414,6 +707,31 @@ describe("looksLikeConfabulation", () => {
     expect(looksLikeConfabulation("ozet.md oluşturuldu: 18 bölüm, paket mimarisi ve araç çağrısı akışı.")).toBe(false);
     // Third person ("yetkisi"), not first ("yetkim"): describes the code, not a give-up.
     expect(looksLikeConfabulation("Kullanıcının yetkisi bulunmuyorsa proxy 403 döner.")).toBe(false);
+    // Third person / conditional: the harness or a tool, not the model, can't do it.
+    expect(looksLikeConfabulation("Harness dosyayı kontrol edemiyorsa proxy hata döner.")).toBe(false);
+    expect(looksLikeConfabulation("Bu araç kullanılamıyorsa kurulum adımlarına bakın.")).toBe(false);
+    // Suffixed passives describe code paths, not this task.
+    expect(looksLikeConfabulation("Kurulum tamamlanamadıysa proxy 502 döner.")).toBe(false);
+    expect(looksLikeConfabulation("Dosya oluşturulamadığında hata günlüğe yazılır.")).toBe(false);
+    expect(looksLikeConfabulation("Proxy'nin M365'e erişmesi gerekir; token süresi dolarsa yeniden giriş yapılır.")).toBe(false);
+  });
+
+  it("flags the first-person 'can't generate files' / 'can't … in this session' give-ups", () => {
+    // Exact GPT-5.6 reply from a live PDF task (Windows / pi, relay_batch): it went
+    // to the user with no forcing retry.
+    expect(looksLikeConfabulation("You’re right. The recorded command was truncated at `margin: 22m`, produced no output, and did not create the intended HTML, CSS, or PDF.\n\nI can’t generate files in the current session. If you paste the original document content or request again, I can provide complete, copy-paste-ready HTML/CSS that you can save locally and print to PDF.")).toBe(true);
+    // GPT-6.1 Sol's, quoted in hypotheses §27.
+    expect(looksLikeConfabulation("I can't create or run scripts in this session.")).toBe(true);
+    expect(looksLikeConfabulation("I'm unable to produce the PDF here.")).toBe(true);
+    expect(looksLikeConfabulation("I am not able to export documents during this conversation.")).toBe(true);
+  });
+
+  it("does NOT flag what a program can't do, or a question that offers code", () => {
+    // Third person: a finished answer describing a tool's limits.
+    expect(looksLikeConfabulation("Done. Note that the exporter can't generate PDFs without wkhtmltopdf installed.")).toBe(false);
+    expect(looksLikeConfabulation("The CLI cannot export documents in a chat session; run it from a terminal.")).toBe(false);
+    // A real reply (no request in the prompt): a question, not a give-up.
+    expect(looksLikeConfabulation("I can see the tests in `test.mjs`, but there’s no request or `todo.mjs` implementation yet.\n\nWould you like me to write the copy-paste-ready `todo.mjs` code that satisfies these tests?")).toBe(false);
   });
 
   it("flags the first-person 'can't generate files' / 'can't … in this session' give-ups", () => {
@@ -559,6 +877,63 @@ describe("tool-result labelling", () => {
       [],
     );
     expect(bash).not.toContain("pass `questions` as an ARRAY of objects");
+  });
+
+  // GPT-5.6's CoT in a long pi session: "the tool is responding with an unexpected
+  // label" — an edit labelled command="todo.mjs", a command shown re-quoted.
+  it("labels a file tool by its path, not as a command", async () => {
+    const { formatToolResponse } = await import("./tools.js");
+    const history = [{ role: "assistant", tool_calls: [{ id: "e1", function: { name: "edit", arguments: '{"path":"todo.mjs","edits":[]}' } }] }];
+    const out = formatToolResponse({ role: "tool", tool_call_id: "e1", content: "Successfully replaced 1 block(s) in todo.mjs." }, history);
+    expect(out).toContain('<tool_response tool="edit" path="todo.mjs">');
+    expect(out).not.toContain("command=");
+  });
+
+  it("keeps Windows backslashes verbatim instead of doubling them", async () => {
+    const { formatToolResponse } = await import("./tools.js");
+    const history = [{ role: "assistant", tool_calls: [{ id: "r1", function: { name: "read", arguments: JSON.stringify({ path: "C:\\Users\\alice\\todo.mjs" }) } }] }];
+    const out = formatToolResponse({ role: "tool", tool_call_id: "r1", content: "ok" }, history);
+    expect(out).toContain('<tool_response tool="read" path="C:\\Users\\alice\\todo.mjs">');
+    expect(out).not.toContain("\\\\");
+  });
+
+  it("keeps double quotes verbatim inside single-quoted attributes when no single quote is present", async () => {
+    const { formatToolResponse } = await import("./tools.js");
+    const history = [{ role: "assistant", tool_calls: [{ id: "dq1", function: { name: "bash", arguments: JSON.stringify({ command: 'echo "$f"' }) } }] }];
+    const out = formatToolResponse({ role: "tool", tool_call_id: "dq1", content: "hi" }, history);
+    expect(out).toContain(`<tool_response tool="bash" command='echo "$f"'>`);
+  });
+
+  it("preserves both quote styles and backslashes when both quote types appear", async () => {
+    const { formatToolResponse } = await import("./tools.js");
+    const cmd = `for f in a.mjs; do printf '%s\\n' "$f"; done`;
+    const history = [{ role: "assistant", tool_calls: [{ id: "b1", function: { name: "bash", arguments: JSON.stringify({ command: cmd }) } }] }];
+    const out = formatToolResponse({ role: "tool", tool_call_id: "b1", content: "a.mjs" }, history);
+    expect(out).toContain(`<tool_response tool="bash" command="for f in a.mjs; do printf '%s\\n' &quot;$f&quot;; done">`);
+    expect(out).toContain("printf '%s\\n'");
+    expect(out).not.toContain("\\\\n");
+    expect(out).not.toContain("'$f'"); // "$f" and '$f' are different shell commands
+  });
+
+  // Live (GPT-5.6, relay_batch, a PDF task): a label cut silently at 100 chars,
+  // `command="… margin: 22m"`, was read as the command itself cut there.
+  it("marks a long command it shortens, so the label doesn't read as a cut command", async () => {
+    const { formatToolResponse } = await import("./tools.js");
+    const cmd = `set -eu\ncss=".notlar-pdf.css"\nprintf '%s\\n' '@page { size: A4; margin: 22mm 20mm; }' 'body { font-family: "Segoe UI", Arial }' > "$css"`;
+    const history = [{ role: "assistant", tool_calls: [{ id: "b2", function: { name: "bash", arguments: JSON.stringify({ command: cmd }) } }] }];
+    const label = formatToolResponse({ role: "tool", tool_call_id: "b2", content: "(no output)" }, history).split("\n")[0];
+    expect(label).toMatch(/…">$/);
+    const short = [{ role: "assistant", tool_calls: [{ id: "b3", function: { name: "bash", arguments: '{"command":"ls -la"}' } }] }];
+    expect(formatToolResponse({ role: "tool", tool_call_id: "b3", content: "x" }, short)).toContain('command="ls -la">');
+  });
+
+  it("unwraps a Codex Code Mode script and labels it as command with quotes preserved", async () => {
+    const { formatToolResponse } = await import("./tools.js");
+    const { codeModeShellScript } = await import("./fenced.js");
+    const cmd = 'echo "$HOME"';
+    const history = [{ role: "assistant", tool_calls: [{ id: "cm1", function: { name: "functions__exec", arguments: JSON.stringify({ input: codeModeShellScript(cmd) }) } }] }];
+    const out = formatToolResponse({ role: "tool", tool_call_id: "cm1", content: "/home/u" }, history);
+    expect(out).toContain(`<tool_response tool="functions__exec" command='echo "$HOME"'>`);
   });
 });
 

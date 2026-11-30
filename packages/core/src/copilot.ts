@@ -71,6 +71,16 @@ const MODEL_TONES: Record<string, string> = {
   "claude-opus-4.8": "Claude_Opus",
   "claude-opus-4.5": "Claude_Opus",
 
+  // `Claude_Auto`: Opus 5.5 by self-ID on the paid scenario ("Claude Opus 5.5",
+  // cutoff 2026-06, with chain-of-thought summaries as `Claude_Opus` sends; on
+  // the included scenario it self-IDs as a GPT model). Over Chathub's paid
+  // scenario each turn spends Opus's priority-access budget, as `Claude_Opus`
+  // does; over StreamHub's paid scenario it spends none (docs §62). So
+  // `claude-auto` goes over StreamHub whatever M365_TRANSPORT says
+  // (STREAMHUB_MODELS), under the paid scenario (PAID_SCENARIO_TONES), and
+  // agent-less, as every StreamHub turn.
+  "claude-auto": "Claude_Auto",
+
   // GPT-5.5 (current generation)
   "gpt-5.5": "Gpt_5_5_Chat",
   "gpt-5.5-quick": "Gpt_5_5_Chat",
@@ -113,8 +123,11 @@ const MODEL_TONES: Record<string, string> = {
   // the included scenario on premium and non-premium accounts alike (#23,
   // tone-probe 2026-10-02, 4/4 + 2/2), so it stays out of PAID_SCENARIO_TONES.
   // What depends on the account is the tool agent — see
-  // PREMIUM_ONLY_AGENT_TONES. `Gpt_6_Sol_Chat` is accepted too but self-IDs
-  // as the GPT-5 chat model on both accounts, agent or not, so it isn't mapped.
+  // PREMIUM_ONLY_AGENT_TONES. `Gpt_6_Sol_Chat` is accepted too and unmapped: on
+  // the included scenario it self-IDs as the GPT-5 chat model on both accounts,
+  // agent or not; on the paid scenario and over StreamHub's `officeweb` it
+  // self-IDs as GPT-6 reasoning, and the web client's "GPT-6" item sends it
+  // (docs §63 F179, F180, H63a).
   "gpt-6-sol": "Gpt_6_Sol_Reasoning",
 
   // GPT-6.1 Sol ("GPT-6.1 Sol" in the web client). Routed like GPT-6 Sol: the
@@ -123,27 +136,47 @@ const MODEL_TONES: Record<string, string> = {
   // tone-probe + agent-tone-probe 2026-10-06, docs §27). The paid scenario
   // serves it too, but every paid turn spends the `GPT61Sol` priority-access
   // budget (40 a day, 75 a week); included turns don't, so it stays out of
-  // PAID_SCENARIO_TONES. Self-IDs as "GPT-6 reasoning model" on both scenarios,
+  // PAID_SCENARIO_TONES. On a premium account on 2026-11-28 a StreamHub
+  // (`officeweb`) turn spent it too, and an included turn still didn't (§66
+  // F188). Self-IDed as "GPT-6 reasoning model" on both scenarios on Oct 6
+  // (on Nov 28 the included one answered "GPT-5 chat model", F188),
   // like GPT-6 Sol, but isn't GPT-6 Sol renamed: agent-less it keeps out of its
   // sandbox when told to and GPT-6 Sol doesn't (docs §29). The tone name has no
   // separator between 6 and 1, and every
   // sibling (`Gpt_61_Sol`, `Gpt_61_Sol_Chat`, `Gpt_61_Reasoning`, …) is rejected.
   "gpt-6.1-sol": "Gpt_61_Sol_Reasoning",
 
-  // GPT-6.2 Sol and GPT-6.2 Astra (the web client's picker since 2026-11-17;
-  // Astra is marked "Uses credits"). Live on our account on the INCLUDED
-  // scenario (one turn each, DeepLeo, 2026-11-19): both answer, as does
-  // gpt-6.1-sol, so they stay out of PAID_SCENARIO_TONES like it. Self-ID is
-  // unreliable on this account (both say GPT-5 / June 2024, as does GPT-5.5
-  // itself), so verdict = DeepLeo, not the model name the reply claims.
-  // `Gpt_6_Astra_Reasoning` is the usage-billed GPT-6 Astra: on the paid
-  // scenario it self-IDs as the GPT-6 reasoning model (December 2025), which
-  // is why it joins PAID_SCENARIO_TONES. The picker replaced it with 6.2 Astra
-  // on 2026-11-17, but the tone still serves.
+  // GPT-6.2 Sol and GPT-6.2 Astra ("GPT-6.2 Sol" / "GPT-6.2 Astra" in the web
+  // client since 2026-11-17; the picker marks Astra "Uses credits"). Picking
+  // either sends its tone and no other model field (capture, docs §45 F120).
+  // Both serve on the included scenario, where the proxy keeps them, like
+  // GPT-6.1 Sol: the paid scenario's metering carries `GPT62SolQuery*` and
+  // `GPT62AstraQuery*` budgets (F121). On a premium account on 2026-11-28 a
+  // `Gpt_62_Sol_Reasoning` turn lowered `GPT62SolQueryDaily` and
+  // `GPT62SolQueryWeekly` by 1 on the included scenario as well as on the paid
+  // one and over StreamHub (§66 F186), so there the included scenario avoids no
+  // budget. Other accounts haven't been read (H66a), and meteredBudgetOf maps
+  // `gpt-6.2-sol` to no budget. Over StreamHub every Astra turn reports a
+  // charge to the user's Copilot credits; Sol's don't (F122). Both self-ID as
+  // "the GPT-6 reasoning model", as they do in the web client itself.
   "gpt-6.2-sol": "Gpt_62_Sol_Reasoning",
   "gpt-6.2-astra": "Gpt_62_Astra_Reasoning",
+
+  // GPT-6 Astra, a usage-billed (Copilot credits) model. Gated like
+  // `Gpt_6_Reasoning`: the BotConnection apology on the included scenario,
+  // served on the paid one (PAID_SCENARIO_TONES) and over StreamHub (F121). The
+  // web client's picker replaced it with GPT-6.2 Astra on 2026-11-17; the tone
+  // still serves.
   "gpt-6-astra": "Gpt_6_Astra_Reasoning",
 
+  // Claude Fable 5.1 ("Fable 5.1" in the web client, marked "Uses credits").
+  // §10 kept it unmapped because the tone self-IDed as GPT-5. Over StreamHub it
+  // self-IDed as "Claude Fable 5.1" on 2026-11-11; on 2026-11-18 it gave a June
+  // 2026 training cutoff over both transports (`Gpt_5_5_Chat`: June 2024) and
+  // its StreamHub turns were charged to Copilot credits (docs §45 F122). Serves
+  // on the included scenario. Unmapped Fable strings land here too.
+  "claude-fable": "Claude_Fable",
+  "claude-fable-5.1": "Claude_Fable",
   // GPT-5.4. Bare `gpt-5.4` has always been the reasoning tone (unlike its
   // siblings); only the `-quick` alias moved, from the retired `Gpt_5_4_Quick`.
   "gpt-5.4": "Gpt_5_4_Reasoning",
@@ -181,6 +214,9 @@ export function getToneForModel(model: string): string {
   // Likewise an unmapped Sonnet 5 string (`claude-sonnet-5[1m]`, a dated
   // `claude-sonnet-5-…`) goes to Sonnet 5's own tone; Sonnet 5.5 strings stay on
   // `Claude_Sonnet` and get the paid scenario from isSonnet55Model.
+  // And an unmapped Fable string (a dated `claude-fable-5-1-…`) goes to
+  // `Claude_Fable` rather than to Sonnet.
+  if (/fable/i.test(model)) return "Claude_Fable";
   if (/opus/i.test(model)) return "Claude_Opus";
   if (/^claude/i.test(model)) {
     return SONNET_5_PATTERN.test(model) && !SONNET_5_5_PATTERN.test(model) ? "Claude_Sonnet_5" : "Claude_Sonnet";
@@ -229,12 +265,21 @@ const PAID_LICENSE_TYPE = "Premium";
  * `Claude_Sonnet_5` is here because its own model, Sonnet 5, only serves on the
  * paid scenario; on the included one the tone is Sonnet 4.6, which
  * `claude-sonnet` already reaches (tone-probe 2026-10-06, docs §26).
+ *
+ * `Gpt_6_Astra_Reasoning` is here for `Gpt_6_Reasoning`'s reason: the included
+ * scenario answers with the BotConnection apology, the paid one serves
+ * (2026-11-18, docs §45 F121).
+ *
+ * `Claude_Auto` is here for `Claude_Sonnet_5`'s reason: the model it names,
+ * Opus 5.5, answers on the paid scenario, and on the included one the tone
+ * self-IDs as a GPT model, which nothing should map (docs §62).
  */
 export const PAID_SCENARIO_TONES: ReadonlySet<string> = new Set([
   "Claude_Opus",
   "Claude_Sonnet_5",
   "Gpt_6_Reasoning",
   "Gpt_6_Astra_Reasoning",
+  "Claude_Auto",
 ]);
 
 /**
@@ -450,7 +495,7 @@ export function toolRequestUsesAgent(tone: string): boolean {
  */
 export function requestUsesAgent(model: string, hasTools: boolean): boolean {
   // The StreamHub transport carries no declarative agent (session.ts).
-  if (getTransport() === "streamhub") return false;
+  if (getTransportForModel(model) === "streamhub") return false;
   return hasTools && toolRequestUsesAgent(getToneForModel(model));
 }
 
@@ -510,12 +555,30 @@ export function getTransport(): Transport {
 }
 
 /**
+ * Model IDs whose turns go over StreamHub whatever M365_TRANSPORT says, under
+ * their own scenario (getScenarioForModel), not StreamHub's `officeweb`.
+ *
+ * `claude-auto` (`Claude_Auto`, Opus 5.5 by self-ID): over Chathub's paid
+ * scenario each turn spends Opus's priority-access budget, as `claude-opus`
+ * does; over StreamHub's paid scenario it spends none (docs §62).
+ */
+export const STREAMHUB_MODELS: ReadonlySet<string> = new Set([
+  "claude-auto",
+]);
+
+/** The transport this model's turns travel on: StreamHub for STREAMHUB_MODELS, else getTransport. */
+export function getTransportForModel(model: string): Transport {
+  return STREAMHUB_MODELS.has(model) ? "streamhub" : getTransport();
+}
+
+/**
  * The `scenario`/`licenseType` pair for a StreamHub turn: the new web client's
  * own, `officeweb` + `Premium`, for every model. The Chathub-era scenarios
  * don't carry over: under `OfficeWebIncludedCopilot` StreamHub refuses GPT-6.1
  * Sol with `InputTokenLimitExceeded`, as Chathub does (§39 F105), and serves it
  * under `officeweb`. The price is the model-ID distinctions that ride on the
  * scenario: under `officeweb` `Claude_Sonnet` is Sonnet 5.5 (2026-11-11, §40).
+ * With Work IQ off (workIqEnabled) it is the paid scenario, as the web client's.
  * `M365_SCENARIO` / `M365_LICENSE_TYPE` win, as on Chathub.
  */
 export function getStreamHubScenario(): ScenarioRouting {
@@ -525,6 +588,34 @@ export function getStreamHubScenario(): ScenarioRouting {
   };
 }
 
+/**
+ * `M365_WORK_IQ=0` sends StreamHub turns as the web client does with its Work IQ
+ * switch off: under the paid scenario (getStreamHubScenario) and without the
+ * built-in BizChat entry (`bizchat-as-gpt-scenario`, session.ts). With Work IQ on,
+ * the client's default and the proxy's, M365 searches the user's work files
+ * (OneDrive, SharePoint) on its own and answers from them, other people's
+ * documents included (hypotheses §64 F182). On unless set to 0/off/false.
+ */
+export function workIqEnabled(): boolean {
+  const v = process.env.M365_WORK_IQ?.trim().toLowerCase();
+  return !(v === "0" || v === "off" || v === "false");
+}
+
+/** The included scenario: the one a non-premium account is served under. */
+export const INCLUDED_SCENARIO = DEFAULT_SCENARIO;
+
+/**
+ * The transport and `scenario`/`licenseType` pair a turn for this model goes
+ * out under: StreamHub's pair (`getStreamHubScenario`) under
+ * `M365_TRANSPORT=streamhub`, the model's own (`getScenarioForModel`) on
+ * Chathub. A model in STREAMHUB_MODELS goes over StreamHub under its own pair,
+ * whatever the variable says. The session logs it as its "Routing:" line.
+ */
+export function getTurnRouting(model: string): ScenarioRouting & { transport: Transport } {
+  if (STREAMHUB_MODELS.has(model)) return { transport: "streamhub", ...getScenarioForModel(model) };
+  const transport = getTransport();
+  return { transport, ...(transport === "streamhub" ? getStreamHubScenario() : getScenarioForModel(model)) };
+}
 /**
  * Whether this model ID is served only on a premium account (a paid Microsoft
  * 365 Copilot seat), on either path: on any other account every turn is the
@@ -572,31 +663,6 @@ export function getScenarioForModel(model: string): ScenarioRouting {
 }
 
 /**
- * `M365_WORK_IQ=0` sends StreamHub turns as the web client does with its Work IQ
- * switch off: under the paid scenario (getStreamHubScenario) and without the
- * built-in BizChat entry (session.ts). With it on, M365 searches the user's work
- * files on its own (hypotheses §64 F182). On unless set to 0/off/false.
- */
-export function workIqEnabled(): boolean {
-  const v = process.env.M365_WORK_IQ?.trim().toLowerCase();
-  return !(v === "0" || v === "off" || v === "false");
-}
-
-/** The included scenario: the one a non-premium account is served under. */
-export const INCLUDED_SCENARIO = DEFAULT_SCENARIO;
-
-/**
- * The transport and `scenario`/`licenseType` pair a turn for this model goes
- * out under: StreamHub's pair (`getStreamHubScenario`) under
- * `M365_TRANSPORT=streamhub`, the model's own (`getScenarioForModel`) on
- * Chathub. The session logs it as its "Routing:" line.
- */
-export function getTurnRouting(model: string): ScenarioRouting & { transport: Transport } {
-  const transport = getTransport();
-  return { transport, ...(transport === "streamhub" ? getStreamHubScenario() : getScenarioForModel(model)) };
-}
-
-/**
  * The priority-access budget this model's turns draw on, or null when it isn't
  * metered: Opus on the paid scenario (Opus 5.5) and `Claude_Sonnet` on the paid
  * scenario (Sonnet 5.5). Opus 4.8, Sonnet 4.6 and Sonnet 5 aren't metered.
@@ -610,8 +676,8 @@ export function meteredBudgetOf(model: string): MeteredBudget | null {
   return null;
 }
 
-/** The env var naming each budget's fallback model. */
-export const PRIORITY_ACCESS_FALLBACK_ENV: Readonly<Record<MeteredBudget, string>> = {
+/** The env var naming a budget's fallback model. GPT-6.1 Sol's and GPT-6.2 Sol's budgets have none. */
+export const PRIORITY_ACCESS_FALLBACK_ENV: Readonly<Partial<Record<MeteredBudget, string>>> = {
   opus: "M365_OPUS_FALLBACK_MODEL",
   "sonnet-5.5": "M365_SONNET_FALLBACK_MODEL",
 };
@@ -622,10 +688,11 @@ export const PRIORITY_ACCESS_FALLBACK_ENV: Readonly<Record<MeteredBudget, string
  * `claude-opus-4.8`), `M365_SONNET_FALLBACK_MODEL` for Sonnet 5.5 (typically
  * `claude-sonnet-5`). Opt-in, because it swaps the model: the response's
  * `model` field then names the one that answered. Ignored when it names a
- * metered model itself.
+ * metered model itself. Null for a budget with no such variable.
  */
 export function priorityAccessFallbackModel(budget: MeteredBudget): string | null {
-  const v = process.env[PRIORITY_ACCESS_FALLBACK_ENV[budget]]?.trim();
+  const name = PRIORITY_ACCESS_FALLBACK_ENV[budget];
+  const v = name ? process.env[name]?.trim() : undefined;
   if (!v || meteredBudgetOf(v)) return null;
   return v;
 }
@@ -696,6 +763,10 @@ export interface CopilotStream {
   metering?: Record<string, number> | null;
   /** True if the model triggered a native custom action this turn (H-NATIVE-6). */
   sawAction?: boolean;
+  /** Copilot credits charged for the turn (the agent runtime's `cq` events). */
+  credits?: number | null;
+  /** Tool calls the agent runtime's own agent made in its cloud workspace (`rl.tc`). */
+  agentToolCalls?: number;
   /** The model's chain of thought this turn (`ChainOfThoughtSummary` messages,
    *  joined by blank lines); empty when the model sent none (§50 F149–F151). */
   reasoning?: string;

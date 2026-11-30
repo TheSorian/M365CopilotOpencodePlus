@@ -6,8 +6,12 @@ import {
   mkdirSync,
 } from "node:fs";
 import { execSync } from "node:child_process";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { homedir } from "node:os";
+import { createWamAuth } from "./wam-auth.js";
+import { atomicWritePrivate, CachePersistenceError } from "./storage.js";
+import { clientCertificatesFrom, type ClientCertificate } from "./client-cert.js";
+import { nativeclientRedirectCode, traceLoginPage } from "./login-page.js";
 
 const CLIENT_ID = "c0ab8ce9-e9a0-42e7-b064-33d422df41f1";
 const AUTHORITY = "https://login.microsoftonline.com/common";
@@ -34,18 +38,29 @@ export function getImageArtifactToken(): Promise<string | null> {
 }
 
 import { createLogger } from "./log.js";
+import { edgeLoginEnabled, getAuthCodeViaEdge } from "./edge-login.js";
+import { awaitLoginCode, retryLogin } from "./auth-flow.js";
 const log = createLogger("auth");
 
 const CONFIG_DIR = join(homedir(), ".config", "opencode-m365");
 
 function resolveFile(envVar: string, defaultName: string): string {
   if (process.env[envVar]) return process.env[envVar]!;
-  mkdirSync(CONFIG_DIR, { recursive: true });
+  mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
   return join(CONFIG_DIR, defaultName);
 }
 
 const CACHE_FILE = resolveFile("M365_CACHE_FILE", "msal-cache.json");
 const SECRETS_FILE = resolveFile("M365_SECRETS_FILE", "secrets.json");
+const wamAuth = createWamAuth({
+  clientId: CLIENT_ID,
+  authority: AUTHORITY,
+  accountFile: join(CONFIG_DIR, "wam-account.json"),
+});
+
+function useWam(): boolean {
+  return process.env.M365_AUTH_MODE === "wam";
+}
 
 // Browser identity for both login paths. These defaults are the §11 F25
 // anti-fingerprint config — empirically tuned against AAD's bot scoring for the
@@ -81,8 +96,10 @@ function loadCache(app: msal.PublicClientApplication) {
 
 function saveCache(app: msal.PublicClientApplication) {
   try {
-    writeFileSync(CACHE_FILE, app.getTokenCache().serialize());
-  } catch {}
+    atomicWritePrivate(CACHE_FILE, app.getTokenCache().serialize());
+  } catch (error) {
+    throw error instanceof CachePersistenceError ? error : new CachePersistenceError(error);
+  }
 }
 
 let _app: msal.PublicClientApplication | null = null;
@@ -102,15 +119,26 @@ function getApp(): msal.PublicClientApplication {
 async function buildAuthUrlForScopes(app: msal.PublicClientApplication, scopes: string[]) {
   const cryptoProvider = new msal.CryptoProvider();
   const { verifier, challenge } = await cryptoProvider.generatePkceCodes();
+  const state = cryptoProvider.createNewGuid();
 
   const authUrl = await app.getAuthCodeUrl({
     scopes,
     redirectUri: REDIRECT_URI,
     codeChallenge: challenge,
     codeChallengeMethod: "S256",
+    state,
   });
 
-  return { authUrl, verifier };
+  return { authUrl, verifier, state };
+}
+
+async function loginViaEdge(scopes: string[]): Promise<string> {
+  const app = getApp();
+  const { authUrl, verifier, state } = await buildAuthUrlForScopes(app, scopes);
+  const code = await getAuthCodeViaEdge(authUrl, state, interactiveTimeoutMs());
+  const result = await app.acquireTokenByCode({ code, scopes, redirectUri: REDIRECT_URI, codeVerifier: verifier });
+  saveCache(app);
+  return result.accessToken;
 }
 
 // --- Shared automated browser login ---
@@ -131,6 +159,10 @@ const BROWSER_PROFILE_DIR = resolveFile("M365_BROWSER_PROFILE", "browser-profile
 // login.microsoftonline.com's device-fingerprinting reads. We override it at the context
 // level (fixes both layers). Deliberately NOT spoofing a different OS: a Windows UA on a
 // Linux navigator.platform is itself an incoherent, flaggable fingerprint (F25 Config-B).
+// The exception is a device certificate (secrets.json `clientCertPath`): Entra does not
+// ask a Linux browser for it (the device shows as "Unregistered" on Linux, and a policy
+// that requires a registered device refuses the sign-in), so that sign-in needs a macOS
+// or Windows M365_LOGIN_UA.
 const LOGIN_USER_AGENT =
   process.env.M365_LOGIN_UA ??
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
@@ -163,6 +195,67 @@ function resolveChromiumPath(): string | undefined {
     }
   }
   return undefined;
+}
+
+/**
+ * The TLS client certificate secrets.json names (`clientCertPath`, `clientCertPassword`),
+ * as Playwright `clientCertificates`. Read on each login, apart from the credential fields
+ * (`loadSecrets`), so the visible login gets it too. Throws when the file is missing.
+ */
+function loginClientCertificates(): ClientCertificate[] | undefined {
+  if (!existsSync(SECRETS_FILE)) return undefined;
+  let data: Record<string, unknown>;
+  try {
+    data = JSON.parse(readFileSync(SECRETS_FILE, "utf-8"));
+  } catch {
+    return undefined; // an unreadable secrets.json gives loadSecrets() nothing either
+  }
+  return clientCertificatesFrom(data, dirname(SECRETS_FILE));
+}
+
+/** Selenium's remote Chrome has no way to take the certificate from us. */
+function warnIfClientCertificateUnused(): void {
+  if (!loginClientCertificates()) return;
+  log.error(
+    "secrets.json names a client certificate, but only the Playwright logins present one; the Selenium browser signs in without it",
+  );
+}
+
+/**
+ * Launch the login browser on the persistent profile (H-R3): the AAD session and
+ * device cookies survive, so later logins are SSO-silent and look like a familiar
+ * device. Hardening: remove the automation signals the AAD fingerprinter reads (the
+ * AutomationControlled blink feature and navigator.webdriver) and present a coherent
+ * Chrome UA (`LOGIN_USER_AGENT`) instead of the default `HeadlessChrome` string.
+ *
+ * With a client certificate configured, Playwright sends all of the browser's traffic
+ * through a local proxy that makes each TLS connection itself and presents the
+ * certificate when one of `CLIENT_CERT_ORIGINS` asks for it.
+ */
+async function launchLoginContext(chromium: any, headless: boolean): Promise<any> {
+  const clientCertificates = loginClientCertificates();
+  if (clientCertificates) {
+    log.info(`Client certificate: offered to ${clientCertificates.map((c) => c.origin).join(", ")}`);
+  }
+  const context = await chromium.launchPersistentContext(BROWSER_PROFILE_DIR, {
+    headless,
+    executablePath: resolveChromiumPath(),
+    args: [
+      "--no-sandbox",
+      "--disable-dev-shm-usage",
+      "--disable-blink-features=AutomationControlled",
+    ],
+    userAgent: LOGIN_USER_AGENT,
+    locale: LOGIN_LOCALE,
+    timezoneId: LOGIN_TIMEZONE,
+    viewport: { width: 1280, height: 800 },
+    ...(clientCertificates ? { clientCertificates } : {}),
+  });
+  await context.addInitScript(() => {
+    // navigator.webdriver === true is the single loudest automation signal.
+    Object.defineProperty(navigator, "webdriver", { get: () => undefined });
+  });
+  return context;
 }
 
 async function capture(page: any, label: string): Promise<void> {
@@ -326,9 +419,10 @@ async function driveAzureLogin(page: any, creds: Credentials): Promise<void> {
 
   // Once the account has a passkey, AAD leads with it. Headless Chromium has no
   // authenticator UI, so the WebAuthn prompt would hang until our timeout; the
-  // empty virtual authenticator makes AAD offer its credential picker instead.
+  // empty virtual authenticator (addEmptyAuthenticator) makes AAD offer this
+  // credential picker instead, and the password route is still allowed.
   if (await clickTextIfVisibleSoon(page, "Use my password", 8000)) {
-    log.info("Step: credential picker - chose password over passkey");
+    log.info("Step: credential picker — chose password over passkey");
   }
 
   if (await isVisibleSoon(page, 'input[name="passwd"]', 8000)) {
@@ -343,7 +437,7 @@ async function driveAzureLogin(page: any, creds: Credentials): Promise<void> {
   // With a passkey registered, MFA becomes a method picker (passkey, code, SMS,
   // call) instead of going straight to the TOTP field.
   if (await clickTextIfVisibleSoon(page, "Use a verification code", 8000)) {
-    log.info("Step: MFA picker - chose verification code");
+    log.info("Step: MFA picker — chose verification code");
   }
 
   if (await isVisibleSoon(page, 'input[name="otc"]', 8000)) {
@@ -366,6 +460,118 @@ async function driveAzureLogin(page: any, creds: Credentials): Promise<void> {
   }
 }
 
+function useSeleniumBrowser(): boolean {
+  return (process.env.M365_BROWSER_PROVIDER ?? "playwright").toLowerCase() === "selenium";
+}
+
+function seleniumServerUrl(): string {
+  return process.env.M365_SELENIUM_URL ?? "http://localhost:4444";
+}
+
+/** Selenium only drives Chrome: setChromeOptions + Chrome performance logs are
+ *  the only ones wired up. Reject firefox/Edge up front instead of failing
+ *  with "performance logs unavailable" mid-login. */
+function seleniumBrowser(): string {
+  const browser = (process.env.M365_SELENIUM_BROWSER ?? "chrome").toLowerCase();
+  if (browser !== "chrome") {
+    throw new Error(
+      `M365_SELENIUM_BROWSER="${browser}" is not supported: Selenium login only works with Chrome (setChromeOptions + Chrome performance logs). Set M365_SELENIUM_BROWSER=chrome or unset it.`,
+    );
+  }
+  return browser;
+}
+
+async function loadSeleniumAuth() {
+  try {
+    return await import("./selenium-auth.js");
+  } catch (error: any) {
+    if (error?.code === "ERR_MODULE_NOT_FOUND" && String(error?.message).includes("selenium-webdriver")) {
+      throw new Error(
+        "Selenium authentication was selected but the optional selenium-webdriver peer is not installed. Install selenium-webdriver in the application and retry.",
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+}
+
+interface SeleniumLoginOptions {
+  credentials?: Partial<Credentials>;
+  timeoutMs: number;
+  artifactLabel: string;
+  interactive?: boolean;
+}
+
+/** Shared Selenium driver lifecycle and PKCE code exchange for both login paths. */
+async function runSeleniumLoginFlow(
+  app: msal.PublicClientApplication,
+  scopes: string[],
+  options: SeleniumLoginOptions,
+): Promise<string> {
+  const {
+    captureSeleniumPage,
+    createSeleniumAuthDriver,
+    driveSeleniumAzureLogin,
+    waitForSeleniumOAuthCode,
+  } = await loadSeleniumAuth();
+  warnIfClientCertificateUnused();
+  const { authUrl, verifier } = await buildAuthUrlForScopes(app, scopes);
+  const serverUrl = seleniumServerUrl();
+  const browser = await createSeleniumAuthDriver({
+    serverUrl,
+    browser: seleniumBrowser(),
+    userAgent: LOGIN_USER_AGENT,
+    locale: LOGIN_LOCALE,
+    timezone: LOGIN_TIMEZONE,
+  });
+  try {
+    log.info(`Using Selenium RemoteWebDriver${options.interactive ? " for interactive login" : ""}: ${serverUrl}`);
+    if (options.interactive) {
+      console.error("[m365 auth] Interactive approval required in the remote Selenium browser.");
+      console.error("[m365 auth] Complete Microsoft sign-in/MFA through the Grid VNC/noVNC session.");
+      console.error(`[m365 auth] Waiting up to ${Math.round(options.timeoutMs / 1000)}s.`);
+    }
+    await browser.driver.get(authUrl);
+
+    const codePromise = waitForSeleniumOAuthCode(browser.driver, options.timeoutMs);
+    const authCode = options.credentials
+      ? await awaitLoginCode(
+          codePromise,
+          driveSeleniumAzureLogin(browser.driver, options.credentials),
+        )
+      : await codePromise;
+
+    const result = await app.acquireTokenByCode({
+      code: authCode,
+      scopes,
+      redirectUri: REDIRECT_URI,
+      codeVerifier: verifier,
+    });
+    saveCache(app);
+    log.info(`Selenium login succeeded as ${result.account?.username}`);
+    return result.accessToken;
+  } catch (err: any) {
+    await captureSeleniumPage(browser.driver, LOGIN_DEBUG_DIR, options.artifactLabel);
+    throw err;
+  } finally {
+    await browser.close();
+  }
+}
+
+async function runSeleniumBrowserLogin(
+  app: msal.PublicClientApplication,
+  scopes: string[],
+  creds: Partial<Credentials>,
+  timeoutMs = 45_000,
+  attempt = 1,
+): Promise<string> {
+  return runSeleniumLoginFlow(app, scopes, {
+    credentials: creds,
+    timeoutMs,
+    artifactLabel: `selenium-attempt-${attempt}-fail`,
+  });
+}
+
 /**
  * Acquire a token for the given scopes via a headless browser login.
  * Retries up to `attempts` times, capturing screenshots/HTML on each failure.
@@ -378,53 +584,32 @@ async function runBrowserLogin(
   creds: Credentials,
   attempts = 3,
 ): Promise<string | null> {
+  if (useSeleniumBrowser()) {
+    return retryLogin(
+      async (attempt) => {
+        log.info(`Selenium browser login attempt ${attempt}/${attempts} for [${scopes.join(", ")}]`);
+        return runSeleniumBrowserLogin(app, scopes, creds, 45_000, attempt);
+      },
+      attempts,
+      async (attempt, error, willRetry) => {
+        log.error(`Selenium browser login attempt ${attempt}/${attempts} failed: ${(error as any)?.message ?? error}`);
+        if (willRetry) {
+          // TOTP codes are single-use per 30s window; wait for a fresh code.
+          await new Promise((resolve) => setTimeout(resolve, 31_000));
+        }
+      },
+    );
+  }
   const { chromium } = await import("playwright");
 
   for (let attempt = 1; attempt <= attempts; attempt++) {
     const { authUrl, verifier } = await buildAuthUrlForScopes(app, scopes);
-    // Persistent context (H-R3): reuse one on-disk profile so AAD session/device
-    // cookies survive → later logins are SSO-silent + look like a familiar device.
-    // Hardening: kill the automation tells the AAD fingerprinter reads — the
-    // AutomationControlled blink feature and navigator.webdriver — and present a
-    // coherent Linux Chrome UA instead of the default `HeadlessChrome` string.
-    const context = await chromium.launchPersistentContext(BROWSER_PROFILE_DIR, {
-      headless: true,
-      executablePath: resolveChromiumPath(),
-      args: [
-        "--no-sandbox",
-        "--disable-dev-shm-usage",
-        "--disable-blink-features=AutomationControlled",
-      ],
-      userAgent: LOGIN_USER_AGENT,
-      locale: LOGIN_LOCALE,
-      timezoneId: LOGIN_TIMEZONE,
-      viewport: { width: 1280, height: 800 },
-    });
-    await context.addInitScript(() => {
-      // navigator.webdriver === true is the single loudest automation signal.
-      Object.defineProperty(navigator, "webdriver", { get: () => undefined });
-    });
+    const context = await launchLoginContext(chromium, true);
     const page = context.pages()[0] ?? (await context.newPage());
+    traceLoginPage(page);
     await addEmptyAuthenticator(context, page);
 
-    // The nativeclient redirect URI is meant for embedded native hosts to
-    // intercept; a real browser follows it one hop further to /common/wrongplace,
-    // so the ?code= only exists transiently. Capture it from the navigation
-    // request itself rather than waiting for the URL to settle.
-    let resolveCode: (code: string) => void;
-    const codePromise = new Promise<string>((res) => {
-      resolveCode = res;
-    });
-    page.on("request", (req: any) => {
-      const u = req.url();
-      if (u.includes("/oauth2/nativeclient") && u.includes("code=")) {
-        const c = new URL(u).searchParams.get("code");
-        if (c) {
-          log.info("Captured auth code from nativeclient redirect");
-          resolveCode(c);
-        }
-      }
-    });
+    const codePromise = nativeclientRedirectCode(page, "");
 
     try {
       log.info(`Browser login attempt ${attempt}/${attempts} for [${scopes.join(", ")}]`);
@@ -458,6 +643,7 @@ async function runBrowserLogin(
       log.info(`Browser login succeeded as ${result.account?.username}`);
       return result.accessToken;
     } catch (err: any) {
+      if (err instanceof CachePersistenceError) throw err;
       await capture(page, `attempt-${attempt}-fail`);
       log.error(`Browser login attempt ${attempt}/${attempts} failed: ${err.message}`);
       if (attempt < attempts) {
@@ -474,6 +660,7 @@ async function runBrowserLogin(
 // --- Token acquisition methods ---
 
 export async function getTokenSilent(): Promise<string | null> {
+  if (useWam()) return wamAuth.getToken(SCOPES, false);
   const app = getApp();
   const accounts = await app.getTokenCache().getAllAccounts();
   if (accounts.length === 0) return null;
@@ -485,7 +672,8 @@ export async function getTokenSilent(): Promise<string | null> {
     });
     saveCache(app);
     return result.accessToken;
-  } catch {
+  } catch (error) {
+    if (error instanceof CachePersistenceError) throw error;
     return null;
   }
 }
@@ -495,6 +683,7 @@ export async function loginAutomated(
   password: string,
   mfaSecret: string,
 ): Promise<string> {
+  if (useWam()) return getToken();
   const app = getApp();
   log.info("Starting automated login...");
   const token = await runBrowserLogin(
@@ -717,45 +906,24 @@ async function loginInteractiveForScopes(scopes: string[]): Promise<string> {
   if (!interactiveAllowed()) {
     throw new Error("Interactive login is disabled (M365_NO_INTERACTIVE=1)");
   }
+  if (useSeleniumBrowser()) {
+    return runSeleniumLoginFlow(getApp(), scopes, {
+      timeoutMs: interactiveTimeoutMs(),
+      artifactLabel: "selenium-interactive-fail",
+      interactive: true,
+    });
+  }
   const { chromium } = await import("playwright");
   const app = getApp();
   const timeoutMs = interactiveTimeoutMs();
   const { authUrl, verifier } = await buildAuthUrlForScopes(app, scopes);
 
-  const context = await chromium.launchPersistentContext(BROWSER_PROFILE_DIR, {
-    headless: false, // the entire point: a human has to see and drive this
-    executablePath: resolveChromiumPath(),
-    args: [
-      "--no-sandbox",
-      "--disable-dev-shm-usage",
-      "--disable-blink-features=AutomationControlled",
-    ],
-    userAgent: LOGIN_USER_AGENT,
-    locale: LOGIN_LOCALE,
-    timezoneId: LOGIN_TIMEZONE,
-    viewport: { width: 1280, height: 800 },
-  });
-  await context.addInitScript(() => {
-    Object.defineProperty(navigator, "webdriver", { get: () => undefined });
-  });
+  // Not headless: the entire point is that a human sees and drives this window.
+  const context = await launchLoginContext(chromium, false);
   const page = context.pages()[0] ?? (await context.newPage());
+  traceLoginPage(page);
 
-  // Same transient-code capture as the automated path: a real browser follows
-  // nativeclient one hop further, so the ?code= only exists on the navigation.
-  let resolveCode: (code: string) => void;
-  const codePromise = new Promise<string>((res) => {
-    resolveCode = res;
-  });
-  page.on("request", (req: any) => {
-    const u = req.url();
-    if (u.includes("/oauth2/nativeclient") && u.includes("code=")) {
-      const c = new URL(u).searchParams.get("code");
-      if (c) {
-        log.info("Captured auth code from nativeclient redirect (interactive)");
-        resolveCode(c);
-      }
-    }
-  });
+  const codePromise = nativeclientRedirectCode(page, " (interactive)");
 
   try {
     // console.error, not log: this is a blocking instruction to a human and must
@@ -789,6 +957,7 @@ async function loginInteractiveForScopes(scopes: string[]): Promise<string> {
     log.info(`Interactive login succeeded as ${result.account?.username}`);
     return result.accessToken;
   } catch (err: any) {
+    if (err instanceof CachePersistenceError) throw err;
     await capture(page, "interactive-fail");
     throw err;
   } finally {
@@ -816,9 +985,14 @@ export function forceReauth(): Promise<boolean> {
 
 async function doForceReauth(): Promise<boolean> {
   try {
+    if (useWam()) return Boolean(await getTokenForScope(SCOPES));
     const silent = await getTokenSilent();
     if (silent) {
       log.info("forceReauth: refreshed silently — no interactive login needed");
+      return true;
+    }
+    if (edgeLoginEnabled()) {
+      await loginViaEdge(SCOPES);
       return true;
     }
     const secrets = loadSecrets();
@@ -838,6 +1012,7 @@ async function doForceReauth(): Promise<boolean> {
       log.info("forceReauth: automated login succeeded");
       return true;
     } catch (err: any) {
+      if (err instanceof CachePersistenceError) throw err;
       if (!canPromptHuman) throw err;
       // Stored creds exist but didn't get through — a policy change, an MFA method
       // swap, or a Conditional Access prompt. A human can still finish it.
@@ -846,6 +1021,7 @@ async function doForceReauth(): Promise<boolean> {
       return true;
     }
   } catch (err: any) {
+    if (err instanceof CachePersistenceError) throw err;
     log.error(`forceReauth failed: ${err.message}`);
     return false;
   }
@@ -873,6 +1049,9 @@ export function loadSecrets(): {
 }
 
 export async function getTokenForScope(scopes: string[]): Promise<string | null> {
+  if (useWam()) {
+    return wamAuth.getToken(scopes, interactiveApprovalEnabled() && interactiveAllowed());
+  }
   const app = getApp();
   const accounts = await app.getTokenCache().getAllAccounts();
   log.info(`getTokenForScope: ${scopes.join(",")} — ${accounts.length} accounts in cache`);
@@ -886,12 +1065,14 @@ export async function getTokenForScope(scopes: string[]): Promise<string | null>
       saveCache(app);
       return result.accessToken;
     } catch (err: any) {
+      if (err instanceof CachePersistenceError) throw err;
       log.info(`getTokenForScope: silent failed (${err.message}), trying browser login`);
     }
   }
 
   // Silent unavailable — fall back to automated browser login with stored creds,
   // then to a human if that's enabled (§13).
+  if (edgeLoginEnabled()) return loginViaEdge(scopes);
   const secrets = loadSecrets();
   const canPromptHuman = interactiveApprovalEnabled() && interactiveAllowed();
   const federated = process.env.M365_FEDERATED_LOGIN === "1";
@@ -900,6 +1081,7 @@ export async function getTokenForScope(scopes: string[]): Promise<string | null>
   try {
     return await runBrowserLogin(app, scopes, secrets);
   } catch (err: any) {
+    if (err instanceof CachePersistenceError) throw err;
     if (!canPromptHuman) throw err;
     log.info(`getTokenForScope: browser login failed (${err.message}), asking for interactive approval`);
     return loginInteractiveForScopes(scopes);
@@ -917,11 +1099,22 @@ export function getToken(): Promise<string> {
 }
 
 async function doGetToken(): Promise<string> {
+  if (useWam()) {
+    const token = await getTokenForScope(SCOPES);
+    if (!token) {
+      throw new Error(
+        "No usable WAM token. Set M365_ENABLE_INTERACTIVE_APPROVAL=1 for the Windows account picker, or M365_LOGIN_HINT to select an existing broker account. Browser fallback is disabled.",
+      );
+    }
+    return token;
+  }
   const silent = await getTokenSilent();
   if (silent) {
     log.info("Token refreshed silently");
     return silent;
   }
+
+  if (edgeLoginEnabled()) return loginViaEdge(SCOPES);
 
   const secrets = loadSecrets();
   // Federated IdPs (Okta/Ping/Duo) own the MFA step: fill credentials headlessly
@@ -946,6 +1139,7 @@ async function doGetToken(): Promise<string> {
   try {
     return await loginAutomated(secrets.email, secrets.password, secrets.mfaSecret);
   } catch (err: any) {
+    if (err instanceof CachePersistenceError) throw err;
     log.info(`Automated login failed (${err.message}), asking for interactive approval`);
     return loginInteractiveForScopes(SCOPES);
   }

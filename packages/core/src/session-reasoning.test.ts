@@ -53,7 +53,7 @@ const cursor = (id: string) => ({ j: `$['${id}'].adaptiveCards[0].body[0].text`,
 const thought = (text: string, id = "cot-1") => ({
   author: "bot", text, messageId: id, messageType: "Progress", contentOrigin: "ChainOfThoughtSummary", addToChainOfThought: true,
 });
-const early = { author: "bot", text: "Sorting it outÔÇª", messageId: "p1", messageType: "Progress", contentOrigin: "EarlyProgress" };
+const early = { author: "bot", text: "Sorting it out…", messageId: "p1", messageType: "Progress", contentOrigin: "EarlyProgress" };
 const code = { author: "bot", text: "Coding and executing", hiddenText: "pwd", messageId: "c1", messageType: "Progress", contentType: "Code" };
 
 // Live 2026-11-20 (Claude_Sonnet_5): the summary grows a sentence per snapshot.

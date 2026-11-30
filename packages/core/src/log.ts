@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 
@@ -34,11 +34,13 @@ function parseBytes(raw: string | undefined): number {
 }
 
 // The debug log keeps a rolling window of the most recent history: at least
-// M365_LOG_MAX_BYTES (default 50MB) is always on disk, because the turn
-// throttle replays that history to know how many turns are left. Past TRIM_AT
-// the OLDEST bytes are cut from the head on a line boundary, via a temporary
-// file and an atomic rename. (`start-m365.cmd` still rotates at 100 MB as a
-// second line of defence.)
+// M365_LOG_MAX_BYTES (default 50MB) of it is always on disk, because the turn
+// throttle replays that history to know how many turns it has left. When the
+// file passes TRIM_AT (a little above the window, so trimming is rare), the
+// OLDEST bytes are cut from the head and the newest M365_LOG_MAX_BYTES are kept
+// — the file never shrinks to nothing and never loses recent lines. The cut is
+// on a line boundary, via a temporary file and an atomic rename (`start-m365.cmd`
+// still rotates at 100 MB locally as a second line of defence).
 const maxBytesRaw = parseBytes(process.env.M365_LOG_MAX_BYTES);
 const MAX_LOG_BYTES = Number.isFinite(maxBytesRaw) && maxBytesRaw > 0 ? maxBytesRaw : 50 * 1024 * 1024;
 const TRIM_AT_BYTES = Math.ceil(MAX_LOG_BYTES * 1.6);
@@ -47,32 +49,51 @@ function timestamp(): string {
   return new Date().toISOString();
 }
 
-/** Rewrites LOG_FILE with only its newest MAX_LOG_BYTES, on a line boundary. */
-function trimToWindow(size: number) {
+/** Rewrites LOG_FILE with only its newest MAX_LOG_BYTES, on a line boundary; true once it has. */
+function trimToWindow(size: number): boolean {
   const keep = Math.min(MAX_LOG_BYTES, size);
   const tmp = `${LOG_FILE}.tmp`;
   let fd: number | undefined;
+  let tail: Buffer | undefined;
   try {
     fd = openSync(LOG_FILE, "r");
     const buf = Buffer.alloc(keep);
     const n = readSync(fd, buf, 0, keep, size - keep);
+    // We cut at an arbitrary byte, so the first line is usually a fragment;
+    // drop it. If the tail has no newline at all, keep everything: an empty
+    // log is never the right answer.
     let start = 0;
     if (size > keep) {
       const nl = buf.subarray(0, n).indexOf(0x0a);
       if (nl >= 0) start = nl + 1;
     }
-    // Close before the rename: Windows refuses to replace a file this process
-    // still holds open (EPERM), and the best-effort catch would hide it.
+    // Close before the rename: Windows refuses to replace a file this process holds open (EPERM).
     closeSync(fd);
     fd = undefined;
-    writeFileSync(tmp, buf.subarray(start, n));
-    renameSync(tmp, LOG_FILE);
+    tail = buf.subarray(start, n);
+    writeFileSync(tmp, tail);
+    renameSync(tmp, LOG_FILE); // atomic: readers see the old or the new file
+    return true;
   } catch {
-    // best effort
+    if (tail === undefined) return false; // best effort
+    // Windows also refuses while another process has the log open (a terminal
+    // tailing it), but lets it be rewritten in place.
+    try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    try {
+      writeFileSync(LOG_FILE, tail);
+      return true;
+    } catch {
+      return false;
+    }
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
 }
+
+// After a trim that failed, the next one waits for another tenth of the window,
+// instead of re-reading the whole window (50MB by default) on every line.
+let nextTrimAt = TRIM_AT_BYTES;
+
 
 function trimIfNeeded(next: number) {
   let size: number;
@@ -81,8 +102,8 @@ function trimIfNeeded(next: number) {
   } catch {
     return; // no log yet, nothing to trim
   }
-  if (size + next < TRIM_AT_BYTES) return;
-  trimToWindow(size);
+  if (size + next < nextTrimAt) return;
+  nextTrimAt = trimToWindow(size) ? TRIM_AT_BYTES : size + Math.ceil(MAX_LOG_BYTES / 10);
 }
 
 function write(level: string, component: string, ...args: unknown[]) {

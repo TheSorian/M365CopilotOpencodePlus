@@ -1,76 +1,92 @@
-import { describe, it, expect } from "vitest";
-import { corsAllowlist, corsHeaders, isAllowedOrigin, ORIGIN_REFUSED } from "./access.js";
+import { describe, expect, it } from "vitest";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { checkAccess, configuredProxyKey, corsHeaders, corsPolicy, type AccessRequest } from "./access.js";
 
-// The policy exists because the proxy spends the signed-in M365 account for
-// whoever reaches it: a LAN machine (closed by binding localhost) and any web
-// page in the browser (closed here, since a page cannot hide its Origin).
-describe("who may reach the proxy", () => {
-  const localOnly: "*" | string[] = [];
+const req = (over: Partial<AccessRequest> = {}): AccessRequest => ({
+  method: "POST",
+  pathname: "/v1/chat/completions",
+  origin: null,
+  authorization: null,
+  apiKey: null,
+  ...over,
+});
 
-  it("lets a client through when it sends no Origin at all", () => {
-    // Every CLI harness — pi, opencode, curl — sends none.
-    expect(isAllowedOrigin(null, localOnly)).toBe(true);
-    expect(isAllowedOrigin(undefined, localOnly)).toBe(true);
-    expect(isAllowedOrigin("", localOnly)).toBe(true);
+describe("corsPolicy", () => {
+  it("is closed by default", () => {
+    expect(corsPolicy(undefined)).toEqual({ kind: "none" });
+    expect(corsPolicy(" , ")).toEqual({ kind: "none" });
   });
-
-  it("refuses a page served from somewhere else", () => {
-    expect(isAllowedOrigin("https://evil.example", localOnly)).toBe(false);
-    expect(isAllowedOrigin("http://evil.example", localOnly)).toBe(false);
-    // Lookalikes must not pass as localhost.
-    expect(isAllowedOrigin("https://localhost.evil.example", localOnly)).toBe(false);
-    expect(isAllowedOrigin("https://127.0.0.1.evil.example", localOnly)).toBe(false);
-  });
-
-  it("allows a desktop harness serving its UI from the machine", () => {
-    expect(isAllowedOrigin("http://localhost:1420", localOnly)).toBe(true);
-    expect(isAllowedOrigin("http://127.0.0.1:3000", localOnly)).toBe(true);
-    expect(isAllowedOrigin("https://localhost", localOnly)).toBe(true);
-    expect(isAllowedOrigin("http://[::1]:4141", localOnly)).toBe(true);
-    // Custom schemes: a web page cannot claim one.
-    expect(isAllowedOrigin("tauri://localhost", localOnly)).toBe(true);
-    expect(isAllowedOrigin("vscode-webview://abc", localOnly)).toBe(true);
-  });
-
-  it("refuses the opaque origin that file:// pages and sandboxed iframes send", () => {
-    // A sandboxed iframe on a malicious page sends exactly this, so it is the
-    // one origin a blanket "allow local" would let through.
-    expect(isAllowedOrigin("null", localOnly)).toBe(false);
-  });
-
-  it("refuses something that is not an origin", () => {
-    expect(isAllowedOrigin("not an origin", localOnly)).toBe(false);
-  });
-
-  it("honours an explicit allowlist", () => {
-    expect(isAllowedOrigin("https://app.example", ["https://app.example"])).toBe(true);
-    expect(isAllowedOrigin("https://other.example", ["https://app.example"])).toBe(false);
-  });
-
-  it("M365_CORS_ORIGIN=* opens everything, and empty means local only", () => {
-    expect(isAllowedOrigin("https://evil.example", "*")).toBe(true);
-    expect(corsAllowlist(undefined)).toEqual([]);
-    expect(corsAllowlist("")).toEqual([]);
-    expect(corsAllowlist("*")).toBe("*");
-    expect(corsAllowlist(" https://a.example , https://b.example ")).toEqual([
-      "https://a.example",
-      "https://b.example",
-    ]);
+  it("reads * and lists, ignoring trailing slashes", () => {
+    expect(corsPolicy("*")).toEqual({ kind: "any" });
+    const p = corsPolicy("http://localhost:3000/, https://app.example");
+    expect(p.kind === "list" && [...p.origins]).toEqual(["http://localhost:3000", "https://app.example"]);
   });
 });
 
-describe("CORS headers", () => {
-  it("echoes the allowed origin instead of a wildcard", () => {
-    const headers = corsHeaders("http://localhost:1420");
-    expect(headers["Access-Control-Allow-Origin"]).toBe("http://localhost:1420");
-    expect(headers.Vary).toBe("Origin");
+describe("corsHeaders", () => {
+  it("sends none by default or without an Origin", () => {
+    expect(corsHeaders(corsPolicy(undefined), "https://evil.example")).toEqual({});
+    expect(corsHeaders(corsPolicy("*"), null)).toEqual({});
   });
-
-  it("sends none for a CLI client, which never reads them", () => {
-    expect(corsHeaders(null)).toEqual({});
+  it("echoes a listed origin and varies on it", () => {
+    const h = corsHeaders(corsPolicy("https://app.example"), "https://app.example");
+    expect(h["Access-Control-Allow-Origin"]).toBe("https://app.example");
+    expect(h.Vary).toBe("Origin");
+    expect(corsHeaders(corsPolicy("https://app.example"), "https://other.example")).toEqual({});
   });
+  it("keeps the old wildcard behaviour with *", () => {
+    expect(corsHeaders(corsPolicy("*"), "https://x.example")["Access-Control-Allow-Origin"]).toBe("*");
+  });
+});
 
-  it("states why a request was refused, so the log is diagnosable", () => {
-    expect(ORIGIN_REFUSED).toContain("M365_CORS_ORIGIN");
+describe("checkAccess", () => {
+  it("lets CLI clients (no Origin) through with no key configured", () => {
+    expect(checkAccess(req(), corsPolicy(undefined), undefined)).toEqual({ kind: "allow" });
+  });
+  it("refuses a browser Origin by default, including a DNS-rebound localhost one", () => {
+    for (const origin of ["https://evil.example", "http://rebind.example:4141"]) {
+      const d = checkAccess(req({ origin }), corsPolicy(undefined), undefined);
+      expect(d).toMatchObject({ kind: "deny", status: 403 });
+    }
+  });
+  it("allows a listed Origin", () => {
+    expect(checkAccess(req({ origin: "https://app.example" }), corsPolicy("https://app.example"), undefined))
+      .toEqual({ kind: "allow" });
+  });
+  it("requires the key when M365_PROXY_KEY is set", () => {
+    const p = corsPolicy(undefined);
+    expect(checkAccess(req(), p, "s3cret")).toMatchObject({ kind: "deny", status: 401 });
+    expect(checkAccess(req({ authorization: "Bearer wrong" }), p, "s3cret")).toMatchObject({ status: 401 });
+    expect(checkAccess(req({ authorization: "Bearer s3cret" }), p, "s3cret")).toEqual({ kind: "allow" });
+    expect(checkAccess(req({ apiKey: "s3cret" }), p, "s3cret")).toEqual({ kind: "allow" });
+  });
+  it("leaves /health and preflights open even with a key", () => {
+    const p = corsPolicy(undefined);
+    expect(checkAccess(req({ method: "GET", pathname: "/health" }), p, "k")).toEqual({ kind: "allow" });
+    expect(checkAccess(req({ method: "OPTIONS" }), p, "k")).toEqual({ kind: "allow" });
+  });
+  it("checks the Origin before the key", () => {
+    const d = checkAccess(req({ origin: "https://evil.example", authorization: "Bearer k" }), corsPolicy(undefined), "k");
+    expect(d).toMatchObject({ kind: "deny", status: 403 });
+  });
+});
+
+describe("configuredProxyKey", () => {
+  it("prefers M365_PROXY_KEY, else reads M365_PROXY_KEY_FILE", () => {
+    const dir = mkdtempSync(join(tmpdir(), "proxy-key-"));
+    const file = join(dir, "key");
+    writeFileSync(file, "from-file\n");
+    expect(configuredProxyKey({})).toBeUndefined();
+    expect(configuredProxyKey({ M365_PROXY_KEY: "direct", M365_PROXY_KEY_FILE: file })).toBe("direct");
+    expect(configuredProxyKey({ M365_PROXY_KEY_FILE: file })).toBe("from-file");
+  });
+  it("fails closed on a missing or empty key file", () => {
+    const dir = mkdtempSync(join(tmpdir(), "proxy-key-"));
+    const empty = join(dir, "empty");
+    writeFileSync(empty, "  \n");
+    expect(() => configuredProxyKey({ M365_PROXY_KEY_FILE: join(dir, "nope") })).toThrow();
+    expect(() => configuredProxyKey({ M365_PROXY_KEY_FILE: empty })).toThrow(/empty/);
   });
 });

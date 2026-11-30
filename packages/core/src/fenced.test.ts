@@ -4,6 +4,7 @@ import {
   renderFencedCall,
   parseFencedToolCalls,
   findFirstToolFence,
+  unreadableToolFence,
   buildSpecMap,
   formatFencedToolDefinitions,
   findShellTool,
@@ -11,11 +12,15 @@ import {
   shellDialect,
   findWriteTool,
   longHeredocAsWrite,
+  longCommandAsScript,
+  harnessWorkingDirectory,
   strippedTypeMember,
   currentFramingVariant,
   defaultFramingForTone,
   defaultFramingForModel,
   transcriptStyleForVariant,
+  codeModeShellScript,
+  unwrapCodeModeShellScript,
 } from "./fenced.js";
 import type { ToolDef } from "./tools.js";
 
@@ -238,6 +243,219 @@ describe("parseFencedToolCalls", () => {
 
 // Opus ends some fenced calls with its native function-call closer (docs §24 F56).
 // These are the replies it actually sent on the count-lines task, verbatim.
+// Every shape here is one a model writes; each used to drop the call or change
+// it. A dropped call ends the harness's turn and reads to the model as having
+// no tools, so what can be read without guessing is read, and the rest is
+// reported (unreadableToolFence) for the caller to ask again.
+describe("fence shapes the models write", () => {
+  const cmds = (text: string, s = specs) => parseFencedToolCalls(text, s).calls.map((c) => JSON.parse(c.function.arguments));
+
+  it("reads a tool name in any case when only one tool has it", () => {
+    expect(cmds("```Bash\nls -la\n```")).toEqual([{ command: "ls -la" }]);
+    expect(cmds("```WRITE_FILE\npath: a.md\n\nhi\n```")).toEqual([{ path: "a.md", content: "hi" }]);
+    // Two tools whose names differ only in case: not guessed.
+    const two = buildSpecMap([readFile, { ...readFile, function: { ...readFile.function, name: "Read_File" } }]);
+    expect(cmds("```READ_FILE\npath: a.md\n```", two)).toEqual([]);
+  });
+
+  it("reads a space before the info word, and ignores what follows it", () => {
+    expect(cmds("``` bash\nls -la\n```")).toEqual([{ command: "ls -la" }]);
+    expect(cmds('```bash title="list"\nls -la\n```')).toEqual([{ command: "ls -la" }]);
+  });
+
+  it("reads tilde fences, whose body may hold backtick fences", () => {
+    expect(cmds("~~~bash\nls -la\n~~~")).toEqual([{ command: "ls -la" }]);
+    const readme = "# Notes\n\n```bash\nnpm test\n```";
+    expect(cmds(`~~~write_file\npath: README.md\n\n${readme}\n~~~`)).toEqual([{ path: "README.md", content: readme }]);
+  });
+
+  it("closes a longer fence only with one at least as long (it used to leave a backtick in the command)", () => {
+    expect(cmds("````bash\nls -la\n````")).toEqual([{ command: "ls -la" }]);
+    const body = "intro\n```\nnot a closer here\n```";
+    expect(cmds(`\`\`\`\`write_file\npath: a.md\n\n${body}\n\`\`\`\``)).toEqual([{ path: "a.md", content: body }]);
+  });
+
+  it("takes an indented block's body without the opener's indentation", () => {
+    expect(cmds("1. List the files:\n\n   ```bash\n   ls -la\n   ```")).toEqual([{ command: "ls -la" }]);
+    expect(cmds("- Save it:\n  ```write_file\n  path: a.py\n\n  def f():\n      return 1\n  ```")).toEqual([
+      { path: "a.py", content: "def f():\n    return 1" },
+    ]);
+  });
+
+  it("keeps the call after an example whose language has symbols in its name (```c++)", () => {
+    expect(cmds("Example:\n```c++\nint main() {}\n```\n```bash\nls -la\n```")).toEqual([{ command: "ls -la" }]);
+  });
+
+  it("reads CRLF line endings", () => {
+    expect(cmds("```bash\r\nls -la\r\n```")).toEqual([{ command: "ls -la" }]);
+  });
+
+  it("reads a closer with the next sentence glued to it", () => {
+    // Real replies (3 of 1,153 whole ones in the logs), every one a dropped call.
+    expect(cmds("```read_file\nSKILL.md\n```Raporu hazırlayabilmem için önce yönergeleri incelemem gerekiyor.")).toEqual([{ path: "SKILL.md" }]);
+    expect(cmds("```bash\nls -la\n``` and that's it")).toEqual([{ command: "ls -la" }]);
+    expect(cmds("```bash\ncommand -v pandoc\n```Word belgesi oluşturamıyorum, ama `notlar.md` hazır.")).toEqual([{ command: "command -v pandoc" }]);
+  });
+
+  it("uses a glued closer only when nothing else closes the block, so a body line ending in ``` isn't cut", () => {
+    const body = "Use `x` like this: ```inline```\nmore text";
+    expect(cmds(`\`\`\`write_file\npath: a.md\n\n${body}\n\`\`\``)).toEqual([{ path: "a.md", content: body }]);
+    // …and after a glued closer, the scan goes on.
+    expect(cmds("```bash\nls -la```\n```bash\npwd\n```")).toEqual([{ command: "ls -la" }, { command: "pwd" }]);
+  });
+
+  it("doesn't take a nested opener for a closer in a block that never closes", () => {
+    // A write cut short mid-document: nothing to run, and no truncated file written.
+    expect(cmds("```write_file\npath: a.md\n\n# Title\n\n```python title=x\nprint(1)\n```\nmore")).toEqual([]);
+  });
+
+  // Review (#71): two cases where a fallback turned prose or partial input into a wrong call.
+  it("never closes a block with a fallback closer inside an open heredoc (a truncated write)", () => {
+    const cut = "```bash\ncat > README.md <<'EOF'\n# Title\n```Then run the following commands\nmake install";
+    expect(cmds(cut)).toEqual([]); // main dropped it; it must not run `cat > README.md` on a cut body
+    expect(unreadableToolFence(cut, specs)?.name).toBe("bash"); // asked again instead
+    expect(cmds("```bash\ncat > a.md <<-EOF\n\t# Title\n\tEOF\necho done```")).toEqual([{ command: "cat > a.md <<-EOF\n\t# Title\n\tEOF\necho done" }]);
+    expect(cmds("```bash\ncat > a.md <<EOF\n# Title```")).toEqual([]); // a glued closer counts the same
+    expect(cmds("```bash\ncat <<<'x' > a\n```Then I will check the file contents.")).toEqual([{ command: "cat <<<'x' > a" }]);
+  });
+
+  it("doesn't take a line that reads as prose for an opener, unless it names a tool", () => {
+    expect(cmds("```Here is the plan for you\n1. List the files\n```bash\nls -la\n```")).toEqual([{ command: "ls -la" }]);
+    expect(cmds("```bash run this one first\nls -la\n```")).toEqual([{ command: "ls -la" }]);
+  });
+
+  it("leaves inline code and a one-line fence inside prose alone", () => {
+    expect(cmds("Run ```bash ls -la``` to see them, then tell me.")).toEqual([]);
+  });
+
+  // #139: CommonMark ends a ``` block at a ```` line, so a longer fence the model
+  // nested in a shorter one closed the outer block early; the outer's own ```
+  // then opened a block that held the call after it.
+  it("nests a longer fence in a shorter one, so the outer block's own closer still closes it", () => {
+    for (const run of ["````", "`````"]) {
+      expect(cmds(`\`\`\`python\n${run}python\nx=1\n${run}\n\`\`\`\n\`\`\`bash\nprintf example\n\`\`\``)).toEqual([{ command: "printf example" }]);
+    }
+    // The same rule keeps a document's example an example (main ran it) and a write whole (main cut it).
+    expect(cmds("```markdown\n# Doc\n````python\nx=1\n````\n```bash\nrm -rf build\n```\n```")).toEqual([]);
+    const readme = "# Title\n````markdown\n```bash\nnpm i\n```\n````";
+    expect(cmds(`\`\`\`write_file\npath: README.md\n\n${readme}\n\`\`\``)).toEqual([{ path: "README.md", content: readme }]);
+  });
+
+  it("keeps a heredoc that writes a four-backtick Markdown example whole (real replies, §67)", () => {
+    // GPT-5.6 and GPT-5.5 Think Deeper wrote this in every real pi run that made the file with a heredoc.
+    // Ended at the file's ```` line, the command ran without its EOF and the model spent a turn rewriting it.
+    const command = [
+      "mkdir -p docs && cat > docs/FORMAT.md <<'EOF'", "# Markdown Code Blocks", "",
+      "When an example must show three-backtick fence syntax literally, wrap it in a longer fence:", "",
+      "````markdown", "```python", "print(greet(\"team\"))", "```", "````", "",
+      "The outer fence uses four backticks, so the inner block stays visible.", "EOF", "cat docs/FORMAT.md",
+    ].join("\n");
+    expect(cmds(`\`\`\`bash\n${command}\n\`\`\``)).toEqual([{ command }]);
+  });
+
+  it("reads a longer opener whose closer never comes as body, so the call around it still closes", () => {
+    // Nested, the ```` line would leave the call open: asked about, with a reason that doesn't fit, and dropped.
+    const command = "cat >> notes.md <<'EOF'\n````markdown\nEOF";
+    expect(cmds(`\`\`\`bash\n${command}\n\`\`\``)).toEqual([{ command }]);
+    expect(cmds("```write_file\npath: GUIDE.md\n\n````markdown\nhello\n```")).toEqual([{ path: "GUIDE.md", content: "````markdown\nhello" }]);
+  });
+
+  it("doesn't read a write whose closer is glued to the next call's opener (``````write_file)", () => {
+    // Opus 4.8 (§67 F189). Read as body, the opener line became file text: main wrote the fence into the file.
+    const text = "```write_file\npath: a.txt\n3000\n``````write_file\npath: a.txt\n8080\n```";
+    expect(cmds(text)).toEqual([]);
+    expect(unreadableToolFence(text, specs)).toEqual({ name: "write_file", reason: "its closing ``` never came on a line of its own" });
+  });
+
+  it("reads a lone longer tool opener inside a call as body, unless its run holds a closer and an opener", () => {
+    // Nested, the ````bash line left the call open, and the re-ask's reason didn't fit: the call's ``` did come.
+    const command = "cat >> notes.md <<'EOF'\n````bash\nEOF";
+    expect(cmds(`\`\`\`bash\n${command}\n\`\`\``)).toEqual([{ command }]);
+    // Inside a block that isn't a tool, it is still the call after that block (#139), here ended by `</invoke>`.
+    expect(cmds("```python\nx=1\n````bash\nls\n</invoke>")).toEqual([{ command: "ls" }]);
+  });
+
+  it("reads every longer opener that never closes as body in one more scan, not one scan per opener", () => {
+    // One opener per scan, each scan a recursive call that held its stack: here 3,000 such lines exceeded the call
+    // stack, and in node 1,000 took seconds and 10,000 used up the heap.
+    const command = `cat > f.md <<'EOF'\n${"````markdown\n".repeat(3000)}EOF`;
+    expect(cmds(`\`\`\`bash\n${command}\n\`\`\``)).toEqual([{ command }]);
+    expect(cmds(Array(3000).fill("```bash\n````x\n```").join("\n"))).toHaveLength(3000);
+  });
+
+  it("stops nesting a longer opener after 8 scans, however the openers are arranged", () => {
+    // Each scan here pushed one opener that the scan before read as body, one scan per repeat: 1,000 repeats took
+    // 1.6 s to parse, and 3,000 at times exceeded the call stack.
+    const unit = ["``````x", "````", "~~~~", "````````bash", "~~~~", "````bash"];
+    expect(cmds(["````bash", ...Array(3000).fill(unit).flat()].join("\n"))).toHaveLength(3000);
+  });
+
+  it("reads a call ended by a native closer inside a block that never closed (#139)", () => {
+    const text = "Fixing it:\n```python\n# comment\nx=1\n```bash\nsed -i s/a/b/ file && pytest\n</invoke>";
+    const { calls, leftover } = parseFencedToolCalls(text, specs);
+    expect(calls.map((c) => JSON.parse(c.function.arguments))).toEqual([{ command: "sed -i s/a/b/ file && pytest" }]);
+    expect(leftover).toBe("Fixing it:\n```python\n# comment\nx=1\n");
+    expect(findFirstToolFence(text, specs)).toEqual({ start: text.indexOf("```bash"), end: text.length });
+    // Without that end marker the call may be cut short: asked about (below), not run.
+    expect(cmds("```python\nx=1\n```bash\nrm -rf bui")).toEqual([]);
+  });
+});
+
+describe("unreadableToolFence", () => {
+  const why = (text: string) => unreadableToolFence(text, specs);
+
+  it("names a tool fence that never closed", () => {
+    expect(why("Let me look.\n```bash\nls -la")).toEqual({ name: "bash", reason: "its closing ``` never came on a line of its own" });
+    // One word after the closer could be an info string; three or more read as prose (above).
+    expect(why("```bash\nls -la\n``` done")?.name).toBe("bash");
+  });
+
+  it("names an edit fence without its markers, and a reply that is one line of fence", () => {
+    expect(why("```edit_file\npath: a.py\njust some text\n```")?.reason).toBe("its SEARCH/REPLACE markers are missing");
+    expect(why("```bash ls -la```")).toEqual({ name: "bash", reason: "it was written on one line" });
+  });
+
+  it("is null when a call parses, or when nothing was a tool call", () => {
+    expect(why("```bash\nls\n```")).toBeNull();
+    expect(why("```bash\nls\n```\n```bash\npwd")).toBeNull(); // one call is enough
+    expect(why("Done. Here is the function:\n\n```python\ndef f():\n    return 1")).toBeNull();
+    expect(why("All done: the tests pass.")).toBeNull();
+    expect(why("Run ```bash ls``` yourself if you want to check.")).toBeNull();
+  });
+
+  // #139: these were dropped with no call and no re-ask.
+  it("names a tool fence inside another block that never closed", () => {
+    // ```bash meant as "close the python block and open this one".
+    expect(why("```python\n# comment\nx=1\n```bash\nsed -i s/a/b/ file && pytest\n```")).toEqual({
+      name: "bash",
+      reason: "it was inside a ```python block that was never closed",
+    });
+    // A doubled closer opens an info-less block.
+    expect(why("```python\nx=1\n```\n```\n```bash\nls\n```")).toEqual({ name: "bash", reason: "it was inside a ``` block that was never closed" });
+    expect(why("~~~text\nnotes\n```bash\nls")?.reason).toBe("it was inside a ~~~text block that was never closed");
+    expect(why("```python\nx=1\n```bash\nrm -rf bui")?.name).toBe("bash");
+  });
+
+  it("is null for a tool fence inside a block that did close: an example in a document", () => {
+    expect(why("Save this as README.md:\n```markdown\n# Readme\n```bash\nnpm i\n```\n```")).toBeNull();
+    expect(why("```markdown\n# Doc\n````python\nx=1\n````\n```bash\nrm -rf build\n```\n```")).toBeNull();
+  });
+
+  it("is null for an example inside a markdown document that never closed", () => {
+    // The fences in a Markdown document are its examples; asked about, the client got the answer to that, not the document.
+    expect(why("Here is the README:\n```markdown\n# Project\n```bash\nnpm install\n```\nThen run npm test.\n")).toBeNull();
+    expect(why("```md\n# Notes\n```bash\nls")).toBeNull();
+  });
+
+  it("names a tool fence in a document that never closed in a block other than markdown (§67 F189, shape 11)", () => {
+    // Only a ```markdown or ```md document's fences count as its examples. Asked about, the client gets the reply to the re-ask.
+    expect(why("Here is the README:\n```text\n# Readme\n```bash\nnpm i\n```\nThen run npm test.\n")).toEqual({
+      name: "bash",
+      reason: "it was inside a ```text block that was never closed",
+    });
+  });
+});
+
 describe("native call closer leaking into a fence (Opus)", () => {
   const SCRIPT = "#!/bin/bash\nwc -l < data.txt | tr -d ' ' > count.txt";
   function argsOf(text: string) {
@@ -584,6 +802,48 @@ describe("longHeredocAsWrite", () => {
     expect(args(r!.call).path).toBe("docs/a.md");
     expect(r?.skipped).toBe("mkdir -p docs");
   });
+
+  // Everything the heredoc rewrite can't carry: here a Python heredoc, the shape
+  // of a long analysis script (`py - <<'EOF'`), which reached Python cut short.
+  describe("longCommandAsScript", () => {
+    const script = `cd data && py - <<'EOF'\n${"print('ı ş ğ', 1)\n".repeat(600)}EOF`;
+
+    it("saves the whole command with the write tool and runs it from there", () => {
+      const r = longCommandAsScript(shellCall(script), tools, "win32", "C:\\Users\\O'Neil\\Temp");
+      expect(r?.path).toMatch(/^C:\/Users\/O'Neil\/Temp\/m365-cmd-[0-9a-f]{8}\.sh$/);
+      expect(r?.write.function.name).toBe("write");
+      expect(args(r!.write)).toEqual({ path: r!.path, content: `${script}\n` });
+      const q = `'${r!.path.replace("'", "'\\''")}'`;
+      expect(args(r!.run)).toEqual({ command: `bash ${q}; s=$?; rm -f ${q}; exit $s` });
+      expect(r?.length).toBe(script.length);
+    });
+
+    it("keeps the call's other arguments on the run", () => {
+      const call = { ...shellCall(script), function: { name: "bash", arguments: JSON.stringify({ command: script, timeout: 600 }) } };
+      expect(args(longCommandAsScript(call, tools, "win32", "C:/t")!.run).timeout).toBe(600);
+    });
+
+    it("leaves alone what the command line carries, or a host it can't run on", () => {
+      expect(longCommandAsScript(shellCall("py - <<'EOF'\nprint(1)\nEOF"), tools, "win32")).toBeNull();
+      expect(longCommandAsScript(shellCall(script), tools, "linux")).toBeNull();
+      expect(longCommandAsScript(shellCall(script), [bash], "win32")).toBeNull();
+      const ps: ToolDef = { type: "function", function: { name: "shell", description: "Run a PowerShell command", parameters: { type: "object", properties: { command: { type: "string" } } } } };
+      const psCall = { ...shellCall(script), function: { name: "shell", arguments: JSON.stringify({ command: script }) } };
+      expect(longCommandAsScript(psCall, [ps, write], "win32")).toBeNull();
+    });
+
+    it("reads the harness's working directory off its system prompt", () => {
+      expect(harnessWorkingDirectory("<skills>…</skills>\n<cwd>\nC:/Users/necmi/proj\n</cwd>")).toBe("C:/Users/necmi/proj"); // pi
+      expect(harnessWorkingDirectory("Environment\n - Primary working directory: C:\\Users\\necmi\\my proj\n - Is a git repository: true")).toBe("C:\\Users\\necmi\\my proj"); // Claude Code
+      expect(harnessWorkingDirectory("<env>\n  Working directory: D:\\work\n</env>")).toBe("D:\\work"); // opencode
+      expect(harnessWorkingDirectory("<cwd>\n/home/necmi\n</cwd>")).toBeUndefined(); // not a Windows path the write tool can reach
+      // pi 0.78 ends its system prompt with this line, after AGENTS.md and the context files
+      expect(harnessWorkingDirectory("You are an expert coding assistant…\nCurrent date: 2026-11-21\nCurrent working directory: C:/Users/necmi/proj")).toBe("C:/Users/necmi/proj");
+      // a context file quoting a cwd line comes first; the harness's own (last) one wins
+      expect(harnessWorkingDirectory("# AGENTS.md\nWorking directory: C:/elsewhere\n…\nCurrent working directory: C:/Users/necmi/proj")).toBe("C:/Users/necmi/proj");
+      expect(harnessWorkingDirectory("edit files in the working directory: create or overwrite them")).toBeUndefined();
+    });
+  });
 });
 
 describe("formatFencedToolDefinitions", () => {
@@ -663,8 +923,8 @@ describe("harness notes (integrated, no OpenCode plugin)", () => {
 });
 
 describe("defaultFramingForTone", () => {
-  it("gives the new GPT-6.2/Astra tones relay_batch, like their GPT-6.x siblings (§44, unbenched)", () => {
-    for (const id of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra"]) {
+  it("gives the §45 models relay_batch, like their GPT-6.x siblings (unbenched; F123's harness runs)", () => {
+    for (const id of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "claude-fable", "claude-fable-5-1-20261101"]) {
       expect(defaultFramingForModel(id)).toBe("relay_batch");
     }
   });
@@ -677,6 +937,11 @@ describe("defaultFramingForTone", () => {
     for (const id of ["claude-opus", "claude-opus-5.5", "claude-opus-4.8", "claude-opus-4.5", "claude-opus-4-8-20261001", "claude-opus-5[1m]"]) {
       expect(defaultFramingForModel(id)).toBe("relay_batch");
     }
+  });
+
+  it("gives claude-auto (Opus 5.5 by self-ID, over StreamHub, agent-less) Opus's relay_batch (§62)", () => {
+    expect(defaultFramingForTone("Claude_Auto")).toBe("relay_batch");
+    expect(defaultFramingForModel("claude-auto")).toBe("relay_batch");
   });
 
   it("asks for batching in relay_batch, and keeps relay's sandbox note and user voice", () => {
@@ -692,6 +957,31 @@ describe("defaultFramingForTone", () => {
     // own sandbox could meet: Sonnet 4.6 3/7 vs relay 6/6.
     expect(formatFencedToolDefinitions([readFile], "relay_batch")).toBe(formatFencedToolDefinitions([readFile], "relay"));
     expect(formatFencedToolDefinitions([bash, readFile], "relay_batch")).not.toBe(formatFencedToolDefinitions([bash, readFile], "relay"));
+  });
+
+  describe("M365_NARRATE (what to say beside each block, §60)", () => {
+    afterEach(() => {
+      delete process.env.M365_NARRATE;
+    });
+
+    it("asks the relays for the block alone when unset", () => {
+      expect(formatFencedToolDefinitions([bash], "relay_batch")).toContain("reply with just a single ```bash block (or one of the other tool blocks below). I'll run it");
+      expect(formatFencedToolDefinitions([bash], "relay")).toContain("reply with just the command in a single ```bash block (or one of the other tool blocks below). I'll run it");
+    });
+
+    it("asks for a short sentence before the block, or a comment opening it", () => {
+      process.env.M365_NARRATE = "sentence";
+      expect(formatFencedToolDefinitions([bash], "relay_batch")).toContain("reply with one short sentence in the first person about your next step (\"I'll …\"), then a single ```bash block");
+      expect(formatFencedToolDefinitions([bash], "relay")).toContain("reply with one short sentence in the first person about your next step (\"I'll …\"), then the command in a single ```bash block");
+      process.env.M365_NARRATE = "comment";
+      expect(formatFencedToolDefinitions([bash], "relay_batch")).toContain("opening it with a one-line # comment that says what it does. I'll run it");
+    });
+
+    it("asks nothing extra of a shell-less toolset", () => {
+      const plain = formatFencedToolDefinitions([readFile], "relay");
+      process.env.M365_NARRATE = "sentence";
+      expect(formatFencedToolDefinitions([readFile], "relay")).toBe(plain);
+    });
   });
 
   it("leaves every other tone on the bench-tuned baseline", () => {
@@ -735,6 +1025,14 @@ describe("defaultFramingForTone", () => {
     // and saved turns on both paths, bench and real pi alike.
     expect(defaultFramingForTone("Gpt_61_Sol_Reasoning")).toBe("relay_batch");
     expect(defaultFramingForModel("gpt-6.1-sol")).toBe("relay_batch");
+  });
+
+  it("gives GPT-5.6 Think Deeper relay_batch (instruction conflict on the agent path, docs §58 F159)", () => {
+    expect(defaultFramingForTone("Gpt_5_6_Reasoning")).toBe("relay_batch");
+    expect(defaultFramingForModel("gpt-5.6-think-deeper")).toBe("relay_batch");
+    // Measured on the reasoning tone only; the chat tone keeps baseline.
+    expect(defaultFramingForTone("Gpt_5_6_Chat")).toBeUndefined();
+    expect(defaultFramingForModel("gpt-5.6")).toBeUndefined();
   });
 
   it("keeps the minimal variant materially shorter than baseline (not a default any more, still selectable)", () => {
@@ -1056,5 +1354,170 @@ describe("strippedTypeMember (a PowerShell [Type]:: M365 stripped, §40 F111)", 
     // A tool that declares nothing takes the host's native shell.
     expect(strippedTypeMember(call("$u = :Replace($c, 'a', 'b')"), [unlabelledShell], "win32")).toBe(":Replace");
     expect(strippedTypeMember(call("$u = :Replace($c, 'a', 'b')"), [unlabelledShell], "linux")).toBeNull();
+  });
+});
+
+describe("Codex and Claude Code shells", () => {
+  const tool = (name: string, properties: Record<string, { type?: string }>, description: string): ToolDef => ({
+    type: "function",
+    function: { name, description, parameters: { type: "object", properties } },
+  });
+  // Shapes as captured from Codex 0.157 and Claude Code 2.1.286 behind copilot-api.
+  const execCommand = tool("exec_command", { cmd: { type: "string" }, workdir: { type: "string" }, yield_time_ms: { type: "number" } }, "Runs a command in a PTY, returning output or a session ID for ongoing interaction.");
+  const shellCommand = tool("shell_command", { command: { type: "string" }, workdir: { type: "string" } }, "Runs a shell command and returns its output.");
+  const CODE_MODE_DESCRIPTION = "Run JavaScript code to orchestrate/compose tool calls\n- Evaluates the provided JavaScript code in a fresh V8 isolate as an async module.";
+  const codeModeExec = tool("functions__exec", { input: { type: "string" } }, CODE_MODE_DESCRIPTION);
+  const claudeBash = tool("Bash", { command: { type: "string" }, description: { type: "string" } }, "Executes a given bash command.\n\nThis tool runs Git Bash (POSIX sh), not cmd.exe or PowerShell.");
+  const claudePowerShell = tool("PowerShell", { command: { type: "string" } }, "Executes a given PowerShell command with optional timeout.");
+
+  it("routes ```bash to Codex's exec_command and shell_command", () => {
+    for (const [shell, param] of [[execCommand, "cmd"], [shellCommand, "command"]] as const) {
+      const { calls } = parseFencedToolCalls("```bash\nls -la\n```", buildSpecMap([shell]));
+      expect(calls, shell.function.name).toHaveLength(1);
+      expect(calls[0].function.name).toBe(shell.function.name);
+      expect(JSON.parse(calls[0].function.arguments)).toEqual({ [param]: "ls -la" });
+    }
+  });
+
+  it("never takes Code Mode's JavaScript exec for a shell while a real one exists", () => {
+    expect(findShellTool([codeModeExec, execCommand])?.function.name).toBe("exec_command");
+    const directExec = tool("exec", { input: { type: "string" } }, CODE_MODE_DESCRIPTION);
+    expect(findShellTool([directExec, shellCommand])?.function.name).toBe("shell_command");
+  });
+
+  it("wraps a ```bash body as a nested exec_command call for Code Mode", () => {
+    const { calls } = parseFencedToolCalls("```bash\necho 'hi' && ls\n```", buildSpecMap([codeModeExec]));
+    expect(calls).toHaveLength(1);
+    expect(calls[0].function.name).toBe("functions__exec");
+    const { input } = JSON.parse(calls[0].function.arguments);
+    expect(input).toBe(codeModeShellScript("echo 'hi' && ls"));
+    expect(input).toContain(`tools.exec_command({ cmd: ${JSON.stringify("echo 'hi' && ls")}`);
+    expect(unwrapCodeModeShellScript(input)).toBe("echo 'hi' && ls");
+  });
+
+  it("round-trips commands with quotes, backslashes and newlines", () => {
+    const command = "cat > a.py <<'EOF'\nprint(\"a\\tb\")\nEOF\nGet-ChildItem C:\\Users";
+    expect(unwrapCodeModeShellScript(codeModeShellScript(command))).toBe(command);
+    expect(unwrapCodeModeShellScript("const r = 1;")).toBeNull();
+  });
+
+  it("passes JavaScript through a fence named after the Code Mode tool, and wraps a command", () => {
+    const specs = buildSpecMap([codeModeExec]);
+    const js = "const r = await tools.exec_command({cmd: \"ls\"});\ntext(JSON.stringify(r));";
+    const asJs = parseFencedToolCalls("```functions__exec\n" + js + "\n```", specs).calls[0];
+    expect(JSON.parse(asJs.function.arguments).input).toBe(js);
+    const asShell = parseFencedToolCalls("```functions__exec\nls -la\n```", specs).calls[0];
+    expect(JSON.parse(asShell.function.arguments).input).toBe(codeModeShellScript("ls -la"));
+  });
+
+  it("presents Code Mode as a shell, not as its JavaScript API", () => {
+    const defs = formatFencedToolDefinitions([codeModeExec], "baseline");
+    expect(defs).toContain("```functions__exec\n<command>\n```");
+    expect(defs).toContain("WRITING A SHELL SCRIPT");
+    expect(defs).not.toContain("V8 isolate");
+  });
+
+  it("renders a past Code Mode call as the command the model wrote", () => {
+    const spec = deriveFencedSpec(codeModeExec);
+    expect(renderFencedCall(spec, { input: codeModeShellScript("cat a.txt") })).toBe("```functions__exec\ncat a.txt\n```");
+  });
+
+  it("sends PowerShell fences to Claude Code's PowerShell tool and bash to its Git Bash", () => {
+    const specs = buildSpecMap([claudeBash, claudePowerShell]);
+    expect(parseFencedToolCalls("```powershell\nGet-ChildItem\n```", specs).calls[0].function.name).toBe("PowerShell");
+    expect(parseFencedToolCalls("```bash\nls\n```", specs).calls[0].function.name).toBe("Bash");
+    // Without a PowerShell tool every shell fence still reaches the one shell (#7).
+    const bashOnly = buildSpecMap([claudeBash]);
+    expect(parseFencedToolCalls("```powershell\nGet-ChildItem\n```", bashOnly).calls[0].function.name).toBe("Bash");
+  });
+
+  it("doesn't tell the model Claude Code's Git Bash tool runs PowerShell", () => {
+    expect(hostPlatformNote(claudeBash, "win32")).toBe("");
+    const both = hostPlatformNote(claudeBash, "win32", undefined, claudePowerShell);
+    expect(both).toContain("HOST PLATFORM: Windows");
+    expect(both).toContain("Git Bash");
+    expect(both).toContain("```powershell");
+    expect(both).not.toContain("runs PowerShell on a real Windows machine");
+    expect(hostPlatformNote(claudeBash, "linux", undefined, claudePowerShell)).toBe("");
+    // Codex's exec_command does run PowerShell on Windows: that note stands.
+    expect(hostPlatformNote(execCommand, "win32")).toContain("runs PowerShell on a real Windows machine");
+  });
+
+  it("reads Claude Code's Git Bash as POSIX, though its description names PowerShell to rule it out", () => {
+    expect(shellDialect(claudeBash, "win32")).toBe("posix");
+    // Code Mode's description is its JavaScript API: the host decides, whatever shells it names.
+    const codeModeNamingBash = tool("functions__exec", { input: { type: "string" } }, `${CODE_MODE_DESCRIPTION}\n- Nested tools run a bash command through exec_command.`);
+    expect(shellDialect(codeModeNamingBash, "win32")).toBe("powershell");
+    expect(hostPlatformNote(codeModeNamingBash, "win32")).toContain("runs PowerShell on a real Windows machine");
+  });
+
+  it("compares a restated Code Mode call by its command, not by the wrapper", () => {
+    const specs = buildSpecMap([codeModeExec]);
+    const commands = (text: string) => parseFencedToolCalls(text, specs).calls
+      .map((c) => unwrapCodeModeShellScript(JSON.parse(c.function.arguments).input));
+    // Two different commands stay two calls, as they do for any other shell…
+    expect(commands("```bash\nls\n```\nSorry, wrong one. This is the command:\n```bash\ncat notes.txt\n```"))
+      .toEqual(["ls", "cat notes.txt"]);
+    // …and a corrected copy of the same one still replaces it.
+    expect(commands("```bash\nls -la</bash>\n```\nOops, here is the same command, correctly formatted:\n```bash\nls -la\n```"))
+      .toEqual(["ls -la"]);
+  });
+
+  it("reads Claude Code and Codex fences through the CommonMark scanner and reports unreadable ones", () => {
+    const claudeSpecs = buildSpecMap([claudeBash, claudePowerShell]);
+    expect(parseFencedToolCalls("```bash\nls -la\n```And then tell me.", claudeSpecs).calls[0]).toMatchObject({
+      function: { name: "Bash", arguments: JSON.stringify({ command: "ls -la" }) },
+    });
+    expect(parseFencedToolCalls("```POWERSHELL\nGet-ChildItem</POWERSHELL>\n```", claudeSpecs).calls[0]).toMatchObject({
+      function: { name: "PowerShell", arguments: JSON.stringify({ command: "Get-ChildItem" }) },
+    });
+    expect(unreadableToolFence("Let me inspect it.\n```Bash\nls -la", claudeSpecs)).toEqual({
+      name: "Bash",
+      reason: "its closing ``` never came on a line of its own",
+    });
+
+    const codexSpecs = buildSpecMap([codeModeExec]);
+    const glued = parseFencedToolCalls("```bash\nls -la\n```I'll inspect the files next.", codexSpecs).calls;
+    expect(glued).toHaveLength(1);
+    expect(unwrapCodeModeShellScript(JSON.parse(glued[0].function.arguments).input)).toBe("ls -la");
+    expect(unreadableToolFence("```functions__exec\nls -la", codexSpecs)).toEqual({
+      name: "functions__exec",
+      reason: "its closing ``` never came on a line of its own",
+    });
+  });
+});
+
+describe("strippedTypeMember (Codex exec_command, §40 F111)", () => {
+  const execTool: ToolDef = {
+    type: "function",
+    function: { name: "exec_command", description: "Runs a command.", parameters: { type: "object", properties: { cmd: { type: "string" } }, required: ["cmd"] } },
+  };
+  const call = (cmd: string) => ({ id: "c", type: "function" as const, function: { name: "exec_command", arguments: JSON.stringify({ cmd }) } });
+
+  it("finds the member whose type was deleted, in Codex's Windows shell", () => {
+    expect(strippedTypeMember(call("$u = :Replace($c, 'a', 'b')\nSet-Content f $u"), [execTool], "win32")).toBe(":Replace");
+    expect(strippedTypeMember(call("if (:IsNullOrWhiteSpace($t)) { 'empty' }"), [execTool], "win32")).toBe(":IsNullOrWhiteSpace");
+    expect(strippedTypeMember(call("$nl = :NewLine"), [execTool], "win32")).toBe(":NewLine");
+  });
+
+  it("leaves whole type names, scopes, drives and labels alone", () => {
+    for (const cmd of [
+      "$u = [regex]::Replace($c, 'a', 'b')",
+      "[System.IO.File]::Exists('a')",
+      "$env:Path; $script:count = 1; Get-Item Env:PATH; cd C:\\work",
+      ":outer foreach ($x in 1..3) { break outer }",
+      "Write-Output \"time: $(Get-Date)\"",
+    ]) expect(strippedTypeMember(call(cmd), [execTool], "win32"), cmd).toBeNull();
+  });
+
+  it("only judges a PowerShell shell", () => {
+    expect(strippedTypeMember(call("$u = :Replace($c, 'a', 'b')"), [execTool], "linux")).toBeNull();
+  });
+});
+
+describe("the Windows PowerShell host note", () => {
+  it("asks for full dotted .NET type names", () => {
+    const note = hostPlatformNote({ type: "function", function: { name: "exec_command", description: "Runs a command.", parameters: { type: "object", properties: { cmd: { type: "string" } } } } }, "win32");
+    expect(note).toContain("[System.Text.RegularExpressions.Regex]::Replace(...)");
   });
 });

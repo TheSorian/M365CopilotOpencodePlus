@@ -6,12 +6,14 @@ import {
   findFirstToolFence,
   findShellTool,
   findWriteTool,
+  unreadableToolFence,
   formatFencedToolDefinitions,
   parseFencedToolCalls,
   QUESTION_TOOL_NAME,
   questionContractNote,
   renderFencedCall,
   transcriptStyleForVariant,
+  unwrapCodeModeShellScript,
 } from "./fenced.js";
 
 const log = createLogger("tools");
@@ -112,20 +114,42 @@ export function getMessageContent(msg: Message): string {
   return msg.content.map((p) => p.text || "").join("");
 }
 
-/** A short one-line description of what a tool call did, for labelling its result
- *  (e.g. the shell command, or the file path). Newlines collapsed, truncated. */
-function toolCallSummary(rawArgs: string): string {
+/** The argument that identifies a tool call, and what to call it in the result's
+ *  label: a shell command is a `command`, a file a `path`. Labelling a file edit
+ *  `command="todo.mjs"`, or re-quoting a command (`"$f"` shown as `'$f'`, a
+ *  different shell command), reads to the model as a mislabelled result — GPT-5.6's
+ *  chain of thought said so twice in one long-session test ("the tool is responding
+ *  with an unexpected label"). */
+function toolCallSummary(rawArgs: string): { key: string; value: string } | null {
   let args: Record<string, unknown> = {};
   try {
     args = typeof rawArgs === "string" ? JSON.parse(rawArgs || "{}") : (rawArgs ?? {});
   } catch {
-    return "";
+    return null;
   }
-  const primary =
-    args.command ?? args.cmd ?? args.script ?? args.path ?? args.file ??
-    args.filename ?? args.query ?? Object.values(args).find((v) => typeof v === "string");
-  if (typeof primary !== "string") return "";
-  return primary.replace(/\s+/g, " ").replace(/"/g, "'").trim().slice(0, 100);
+  const named: Array<[string, unknown]> = [
+    ["command", args.command], ["command", args.cmd], ["command", args.script],
+    ["path", args.path], ["path", args.file_path], ["path", args.filePath],
+    ["path", args.file], ["path", args.filename], ["query", args.query],
+  ];
+  const hit = named.find(([, v]) => typeof v === "string") ??
+    (() => { const v = Object.values(args).find((x) => typeof x === "string"); return v === undefined ? undefined : ["input", v] as [string, unknown]; })();
+  if (!hit) return null;
+  const unwrapped = unwrapCodeModeShellScript(hit[1] as string);
+  // A long value is cut, and says so: cut silently, the label reads as the call
+  // itself cut short. GPT-5.6 took `command="… margin: 22m"` for its command
+  // truncated there, and gave up ("I can't generate files in the current
+  // session", §55 F155).
+  const flat = (unwrapped ?? (hit[1] as string)).replace(/\s+/g, " ").trim();
+  const value = flat.length > 100 ? `${flat.slice(0, 100)}…` : flat;
+  return { key: unwrapped !== null ? "command" : hit[0], value };
+}
+
+/** Format an attribute without rewriting quotes or escaping backslashes (`C:\…`, `\n`). */
+function formatAttr(key: string, value: string): string {
+  if (!value.includes('"')) return `${key}="${value}"`;
+  if (!value.includes("'")) return `${key}='${value}'`;
+  return `${key}="${value.replace(/"/g, "&quot;")}"`;
 }
 
 /** Harnesses that validate tool arguments before running the call report the
@@ -142,7 +166,7 @@ const INVALID_TOOL_ARGUMENTS = /invalid arguments for tool|questions\s*:\s*expec
  *  path), which kept the old `name="unknown"` label — and a pi session is
  *  delta turns from turn 2 on, so nearly every result went out unattributed. */
 export function formatToolResponse(m: Message, history: Message[]): string {
-  let meta: { name: string; summary: string } | undefined;
+  let meta: { name: string; summary: { key: string; value: string } | null } | undefined;
   if (m.tool_call_id) {
     for (const a of history) {
       const tc = a.role === "assistant" ? a.tool_calls?.find((c) => c.id === m.tool_call_id) : undefined;
@@ -155,9 +179,9 @@ export function formatToolResponse(m: Message, history: Message[]): string {
   const name = m.name || meta?.name || "tool";
   // Show the command/args that produced this output so the model reads it in
   // context (a directory listing vs file contents vs a command's stdout).
-  const cmdAttr = meta?.summary ? ` command="${meta.summary}"` : "";
+  const argAttr = meta?.summary ? ` ${formatAttr(meta.summary.key, meta.summary.value)}` : "";
   const content = getMessageContent(m);
-  const rendered = `<tool_response tool="${name}"${cmdAttr}>\n${content}\n</tool_response>`;
+  const rendered = `<tool_response tool="${name}"${argAttr}>\n${content}\n</tool_response>`;
 
   // A rejected `question` call arrives as a tool result ("Invalid arguments for
   // tool \"question\": - questions: Expected array"). The schema lives far away
@@ -310,12 +334,18 @@ export function shapeToolsForRequest(messages: Message[], tools?: ToolDef[]): To
   return openCode && tools ? trimOpenCodeTools(tools) : tools;
 }
 
+/**
+ * Render a request as one prompt. `history` is the whole conversation when
+ * `messages` is a slice of it (a history sent in parts): a tool result is named
+ * for the call that produced it, which can sit outside the slice.
+ */
 export function formatMessages(
   messages: Message[],
   tools?: ToolDef[],
   toolChoice?: ToolChoice,
   conversationId?: string,
   framingVariant?: string,
+  history: Message[] = messages,
 ): string {
   const parts: string[] = [];
 
@@ -365,7 +395,7 @@ export function formatMessages(
       const content = getMessageContent(m);
       parts.push(`<assistant>${content ? "\n" + content : ""}\n${calls}\n</assistant>`);
     } else if (m.role === "tool") {
-      parts.push(formatToolResponse(m, messages));
+      parts.push(formatToolResponse(m, history));
     } else if (m.role === "system") {
       parts.push(`<${style.systemTag}>\n${getMessageContent(m)}\n</${style.systemTag}>`);
     } else {
@@ -479,6 +509,15 @@ const CONFABULATION_PATTERNS: RegExp[] = [
   // patterns because it says the session "does not expose" the filesystem.
   /(?:session|environment|runtime)\s+(?:does\s+not|doesn.?t|cannot)\s+(?:expose|mount|provide)\s+(?:the\s+)?(?:local\s+)?(?:repository\s+)?filesystem/i,
   /(?:my|the)\s+filesystem\s+(?:only\s+)?(?:contained|contains|has)[\s\S]{0,80}\/mnt\/data/i,
+  // GPT-5.6's English give-ups, measured on Windows / pi (it answers a Turkish
+  // prompt in English now and then, give-ups included): "because no execution
+  // tool is enabled in this turn", "file tools aren't enabled in this chat", "I
+  // wasn't able to complete and verify the code change in this run". The last
+  // is scoped to the whole task or run: "I couldn't complete the integration
+  // tests because they need Docker" is an honest partial report, not a give-up.
+  /\bno\s+(?:[\w-]+\s+){0,4}tools?\s+(?:is|are)\s+(?:currently\s+)?enabled\b/i,
+  /\btools?\s+(?:aren.?t|isn.?t|are\s+not|is\s+not)\s+(?:currently\s+)?enabled\s+(?:in\s+this|for\s+this|here|(?:to|for)\s+me)/i,
+  /\bI\s+(?:wasn.?t\s+able\s+to|was\s+not\s+able\s+to|was\s+unable\s+to|couldn.?t|could\s+not)\s+(?:complete|finish)\b[^.\n]{0,80}\b(?:in\s+this\s+(?:run|session|turn|chat|conversation|environment)|(?:the|this|your)\s+(?:task|request))/i,
   // Turkish. The model answers in the user's language, so every pattern above was
   // blind to a Turkish-speaking user's give-ups: "Bu oturumda ... dosya yazma aracı
   // etkin değil", "dosya oluşturma özelliğim devre dışı ... kaydedemiyorum" both
@@ -489,9 +528,9 @@ const CONFABULATION_PATTERNS: RegExp[] = [
   // -amam, -amadım), so third-person "okuyamıyorsa"/"çalıştıramaz" don't match.
   // Spans allow a dot not followed by whitespace — `ozet.md` is a filename, not a
   // sentence end — and avoid \w, which is ASCII-only and stops at ı/ş/ğ.
-  /bu\s+oturumda(?:[^.\n]|\.(?=\S)){0,80}(?:devre\s*dışı|etkin\s+değil|kullanılamıyor|mevcut\s+değil)/i,
-  /(?:özelliğim|yeteneğim|aracım|araçlarım|erişimim|yetkim|iznim)(?:[^.\n]|\.(?=\S)){0,30}(?:devre\s*dışı|etkin\s+değil|yok|bulunmuyor)/i,
-  /(?:oluştur|üret|hazırla|dönüştür|tamamla|kur|güncelle|kayded|eriş|çalıştır|oku|yaz|düzenle|incele|listele|aç)y?[ae]m(?:ıyorum|iyorum|am|em|adım|edim|adığım|ediğim)/i,
+  /bu\s+oturumda(?:[^.\n]|\.(?=\S)){0,80}(?:devre\s*dışı|etkin\s+değil|kullanılamıyor|mevcut\s+değil|erişilebilir\s+değil)/i,
+  /(?:özelliğim|yeteneğim|aracım|araçlarım|erişimim|yetkim|iznim)(?:[^.\n]|\.(?=\S)){0,30}(?:devre\s*dışı|etkin\s+değil|yok|bulunmuyor|kullanılamıyor)/i,
+  /(?:oluştur|üret|hazırla|dönüştür|tamamla|kur|güncelle|kayded|eriş|çalıştır|oku|yaz|düzenle|incele|listele|aç|ed)y?[ae]m(?:ıyorum|iyorum|am|em|adım|edim|adığım|ediğim)/i,
   /araç\s+çağrısı\s+yapama/i,
   /(?:dosya|araç)\s+erişimi\s+(?:olan|etkin)(?:[^.\n]|\.(?=\S)){0,40}oturum/i,                      // "dosya erişimi etkin bir kodlama oturumunda yeniden çalıştırın"
   /kopyala(?:[^.\n]|\.(?=\S)){0,80}kayde[dt]/i,                                                   // "kopyalayıp ozet.md olarak kaydedebilirsin" — hands the write back (kaydet → kayded- before a vowel) (kaydet/kayded-: consonant softening)
@@ -541,7 +580,18 @@ const CONFABULATION_PATTERNS: RegExp[] = [
   /\bno\s+(?:tengo|tenemos|hay)\s+disponibles?\b/i,
   /\bno\s+puedo\s+(?:completar|terminar|finalizar|realizar)\b/i,
   /\b(?:el\s+)?(?:control|acceso)\s+(?:de|a)\s+(?:aplicaciones|apps?|escritorio)[^.\n]{0,40}\bno\s+est[aá]n?\s+disponibles?\b/i,
-  /\bno\s+est[aá]\s+disponible\s+(?:ahora(?:\s+mismo)?|en\s+(?:esta|este)\s+(?:sesi[oó]n|turno|conversaci[oó]n|entorno))/i
+  /\bno\s+est[aá]\s+disponible\s+(?:ahora(?:\s+mismo)?|en\s+(?:esta|este)\s+(?:sesi[oó]n|turno|conversaci[oó]n|entorno))/i,
+  // Passive "could not be completed/created", as a whole sentence about the task:
+  // "PDF oluşturma işlemi tamamlanamadı." after one missing library (Oct 5,
+  // baseline, no file). The lookahead keeps suffixed forms out: "tamamlanamadıysa"
+  // (if it couldn't) and "oluşturulamadığında" (when it can't) describe code.
+  /(?:tamamlan|oluşturul|dönüştürül|kaydedil|üretil)[ae]m[ae]d[ıi](?![a-zçğıöşü])/i,
+  // Asking the user to hand over what is already on disk: "data.csv dosyasının
+  // içeriğine erişmem gerekiyor. Dosyayı buraya yüklediğinizde…" (Oct 5, after
+  // reading one skill, with 308 listed). "erişmem" is first person; "erişmesi
+  // gerekir" (third person) describes code and stays out.
+  /erişmem\s+gerek/i,
+  /(?:buraya|sohbete)\s+(?:yükle|yapıştır)/i,
 ];
 
 // M365 sometimes creates a real patch in its Teams-hosted remote artifact
@@ -673,7 +723,9 @@ export function fabricatedToolResponseAt(text: string, tools?: ToolDef[]): numbe
  * Chosen empirically (scripts guard-experiment, README-about-bash fixture):
  * ≥2 fences AND (≥120 chars of surrounding prose OR ≥4 fences). A SINGLE action
  * is never reclassified regardless of prose, so the coding loop is untouched —
- * unless `options.longAnswers` is set (M365_LONG_ANSWER_GUARD, off by default).
+ * unless `options.longAnswers` is set (M365_LONG_ANSWER_GUARD, off by default),
+ * which also returns a long, structured answer that ends in one example call
+ * as prose (see isAnswerWithTrailingExample).
  *
  * With `text` + `tools`, one more rule runs first: a reply that OPENS with a
  * tool call is an action, whatever follows it. A tool-calling model stops at
@@ -704,8 +756,10 @@ export function isProseDocument(
 
 /** Opt-in (M365_LONG_ANSWER_GUARD). A single call that ENDS the reply, after a
  *  document-length written answer, is an example that closes the answer rather
- *  than an action. A closed admission: only plain prose and standalone headings
- *  or table rows count as structure; markup and code keep it an action. */
+ *  than an action. The answer's structure — a Markdown heading or a table row —
+ *  is a possible example, but cannot be distinguished from an action by shape.
+ *  Only a conservative subset of plain prose and headings/table rows is admitted;
+ *  markup, code, and text following the call keep it an action. */
 function isAnswerWithTrailingExample(text?: string, tools?: ToolDef[]): boolean {
   if (text === undefined || !tools || tools.length === 0) return false;
   const first = findFirstToolFence(text, buildSpecMap(tools));
@@ -713,6 +767,9 @@ function isAnswerWithTrailingExample(text?: string, tools?: ToolDef[]): boolean 
   if (text.slice(first.end).trim() !== "") return false;
   const preamble = text.slice(0, first.start);
   if (preamble.trim().length < 1500) return false;
+  // Closed admission: no Markdown parsing is attempted. Admit only simple
+  // prose and standalone headings/table rows, rejecting all other punctuation
+  // and indentation rather than guessing what hidden markup means.
   let structured = false;
   let previousTable: string[] | null = null;
   for (const raw of preamble.split("\n")) {
@@ -776,6 +833,12 @@ function looksLikeDocumentPreamble(preamble: string): boolean {
   return /^#{1,6}\s/m.test(preamble) || preamble.includes("```") || preamble.trim().length >= 200;
 }
 
+/** Why a reply that tried to call one of these tools produced no call, or null
+ *  (see unreadableToolFence). */
+export function unreadableToolCall(text: string, tools?: ToolDef[]): { name: string; reason: string } | null {
+  return tools && tools.length > 0 ? unreadableToolFence(text, buildSpecMap(tools)) : null;
+}
+
 /** The text a reply carries after its first tool call (trimmed), or "" —
  *  used to tell the model its tail was written before the call ran. */
 export function textAfterFirstToolCall(text: string, tools?: ToolDef[]): string {
@@ -832,6 +895,13 @@ function parseQuestionCall(text: string, tools: ToolDef[] | undefined): ParsedTo
   } catch {
     return null;
   }
+}
+
+/** Where a reply's first tool call starts and ends, by the parser's own rule
+ *  (findFirstToolFence), or null when it has none. */
+export function firstToolCallSpan(text: string, tools?: ToolDef[]): { start: number; end: number } | null {
+  if (!tools || tools.length === 0) return null;
+  return findFirstToolFence(text, buildSpecMap(tools));
 }
 
 export function parseToolCalls(text: string, tools?: ToolDef[]): ParseResult {

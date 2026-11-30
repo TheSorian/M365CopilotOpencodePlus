@@ -1,6 +1,11 @@
 import {
   ModelSession,
+  AetherSession,
   type ModelSessionOptions,
+  type TurnSession,
+  type CopilotStream,
+  type Backend,
+  resolveModelRoute,
   createLogger,
   trunc,
   getToneForModel,
@@ -31,10 +36,8 @@ import {
   secondsUntilReset,
   type PriorityAccessExhaustion,
   formatMessages as formatCoreMessages,
-  type ParsedToolCall,
   attachmentUrls,
   parseToolCalls,
-  millisecondArgsFixed,
   buildSpecMap,
   looksLikeConfabulation,
   looksLikeHallucinatedCompletion,
@@ -42,9 +45,13 @@ import {
   truncateAtFabricatedToolResponse,
   fabricatedToolResponseAt,
   textAfterFirstToolCall,
+  unreadableToolCall,
   longHeredocAsWrite,
+  longCommandAsScript,
+  harnessWorkingDirectory,
   strippedTypeMember,
   findRecognizedShellTool,
+  toolsBlock,
   formatToolResponse,
   formatToolSchemas,
   formatToolChoiceInstruction,
@@ -59,8 +66,21 @@ import {
   fetchImageBytes,
   type CapturedImage,
   type ParseResult,
+  type ParsedToolCall,
 } from "@m365-copilot/core";
 import { ChatCompletionRequest } from "./schemas.js";
+import { toolTurnNarration } from "./narration.js";
+import { maxTurnParts, planFullPrompt, planText, turnChunkBytes } from "./replay.js";
+import { estimateTokens, reportsUsage } from "./usage.js";
+import {
+  cleanHarnessMessages,
+  harnessPromptMode,
+  leanHarnessTools,
+  millisecondArgsFixed,
+  streamErrorsAsText,
+  streamErrorText,
+  stripGatewayToolTipsFromMessages,
+} from "./harness.js";
 import type { z } from "zod/v4";
 
 const log = createLogger("handler");
@@ -257,6 +277,14 @@ const CONFAB_FORCE_PROMPT =
 const MIDTASK_FORCE_PROMPT =
   "Your tools are working: your previous command really ran on this machine, and its real output is in the last <tool_response>. Continue the task from there with ONE tool block for the next step. A missing program or library is not a missing tool — install it with the package manager (pip, npm, …) or do the job with what is already installed. Output only the tool block, nothing else.";
 
+// Sent (in the same conversation) when the reply tried to call a tool but the
+// call couldn't be read (unreadableToolCall): a fence never closed, an edit
+// without its markers. Passed on as prose instead, it ends the harness's turn,
+// and the model reads the silence as having no tools.
+function unreadableCallPrompt(bad: { name: string; reason: string }): string {
+  return `(Note: your last reply had a \`\`\`${bad.name} block that couldn't be read as a tool call — ${bad.reason} — so nothing ran. If you meant to run it, send it again as one block: \`\`\`${bad.name} on its own line, then its content, then \`\`\` on a line of its own. If you didn't mean to, reply without it.)`;
+}
+
 // Forcing follow-up when the model CLAIMS it did a file change but ran no tool.
 const HALLUCINATION_FORCE_PROMPT =
   "You have NOT actually done that — no tool ran this turn, so nothing changed on disk. Do not claim a file was created, replaced, or updated until a <tool_response> confirms it. Emit ONE ```bash block now that performs the change for real (write the file with a `cat > path <<'EOF' … EOF` heredoc), and nothing else.";
@@ -321,9 +349,10 @@ const OUTPUT_CHAR_CEILING = process.env.M365_OUTPUT_CHAR_CEILING !== undefined
   ? Number(process.env.M365_OUTPUT_CHAR_CEILING)
   : 12_000;
 
-/** "length" when the answer is at/over the empirical output ceiling, else "stop". */
-function outputFinishReason(text: string): "stop" | "length" {
-  if (OUTPUT_CHAR_CEILING > 0 && text.length >= OUTPUT_CHAR_CEILING) {
+/** "length" when the answer is at/over the empirical output ceiling, else "stop".
+ *  Chat's ceiling: the agent runtime's answers run longer. */
+function outputFinishReason(text: string, chat = true): "stop" | "length" {
+  if (chat && OUTPUT_CHAR_CEILING > 0 && text.length >= OUTPUT_CHAR_CEILING) {
     log.info(`Output at ceiling (${text.length} ≥ ${OUTPUT_CHAR_CEILING} chars) — finish_reason=length (likely truncated; harness should continue)`);
     return "length";
   }
@@ -365,11 +394,15 @@ function recoveryPrompt(body: ChatBody, reason: "confab" | "remote" | "halluc", 
       : HALLUCINATION_FORCE_PROMPT;
   }
   if (!tools.length) return "The requested tool is not provided. Explain that limitation without claiming the action completed.";
-  return reason === "remote"
+  const correction = reason === "remote"
     ? "A remote artifact or download link is not evidence that the requested change was applied. Do not offer a remote patch or artifact as a completed change; use only a provided tool whose definition supports the requested action."
     : reason === "confab"
       ? "Continue using only the capabilities declared by the provided tools; do not assume filesystem or shell access beyond their definitions."
       : "No tool ran this turn. Do not claim the requested action completed without a confirming <tool_response>.";
+  // Reuse the canonical fenced templates, not a second argument-format renderer.
+  // Only the definitions are needed: framing variants can assert shell/file access.
+  const definitions = toolsBlock(tools);
+  return `${correction}\n\nUse ONE fenced tool call with an exact tool name and the argument format below, then wait for its <tool_response>. Output only that single tool block, nothing else.\n\n${definitions}`;
 }
 
 /** Only a standalone command in the current user turn requests a replay. */
@@ -441,10 +474,11 @@ function messageSnapshot(message: ParsedMessage): string {
   return JSON.stringify(stable(message));
 }
 
+
 // --- Per-conversation state ---
 
 interface ConversationState {
-  session: ModelSession;
+  session: TurnSession;
   sentMessageCount: number;
   /** Exact serialized request prefix; counts alone cannot detect rewritten history. */
   sentMessageSnapshot?: string[];
@@ -458,13 +492,32 @@ interface ConversationState {
    *  Opus fallback, #18) can't continue the M365 conversation — it may need
    *  another scenario — so it starts a fresh one with the full history. */
   servedModel?: string;
-  /** Characters in the prompt that last sent this M365 conversation the whole
-   *  history. Only an answered opening can show M365 failed to keep it. */
+  /** The second half of a long command (longCommandAsScript): sent, without a
+   *  turn on M365, when the result of the write call `writeId` comes back. */
+  chain: { writeId: string; run: ParsedToolCall } | null;
+  /** replyKey of the last reply this conversation gave the client. */
+  lastReply: string | null;
+  /** Characters in the turn that last sent this M365 conversation the whole
+   *  history (its opening, or a replay into it; the first part, when the
+   *  history went in parts). */
   openingChars: number;
+  /** That prompt was answered. Only an answered one can show that M365 didn't
+   *  keep a history that long; one it never processed shows nothing. */
   openingAnswered: boolean;
   /** M365 lost this conversation's history after a reply had already streamed:
    *  the next request replays the whole history in a fresh conversation. */
   replayNext: boolean;
+  /** On the agent runtime (Cowork or Code), whose conversations show in the user's sidebar. */
+  runtime: boolean;
+  /** Requests running in it now: the pool doesn't drop it for idleness meanwhile. */
+  activeRequests: number;
+}
+
+/** What a client echoes back of a reply in its next request: the tool-call ids
+ *  (they pair the results, so they come back verbatim), else the text. */
+function replyKey(m: ParsedMessage | undefined): string | null {
+  if (m?.role !== "assistant") return null;
+  return m.tool_calls?.length ? m.tool_calls.map((c) => c.id).join(" ") : getMessageContent(m).trim();
 }
 
 /**
@@ -498,30 +551,65 @@ export function executedOnlyFirstNote(fabricated: boolean, droppedCalls: number,
 
 // --- Session pool: maps conversation fingerprint → M365 session ---
 
-/** Idle conversations stay pooled for 24 h (M365_CONVERSATION_TTL_HOURS),
- *  at most 1,000. M365 kept one idle 21 h; an eviction makes the next request
- *  replay the whole history, which a long history may not survive (§46 F125). */
+/** How long an idle conversation stays in the pool, in hours
+ *  (M365_CONVERSATION_TTL_HOURS). M365 keeps a conversation much longer: one
+ *  idle for 21 h still recalled its earlier turns (docs/hypotheses.md §46 F126).
+ *  An evicted conversation's next request replays the whole history into a
+ *  fresh M365 conversation, and a long history can be too big for M365 to keep
+ *  (F125). It was 30 minutes. */
 const DEFAULT_CONVERSATION_TTL_HOURS = 24;
 export function conversationTtlMs(): number {
   const hours = Number(process.env.M365_CONVERSATION_TTL_HOURS);
   return (Number.isFinite(hours) && hours > 0 ? hours : DEFAULT_CONVERSATION_TTL_HOURS) * 3_600_000;
 }
+/** How long an idle Cowork or Code conversation stays, in minutes
+ *  (M365_RUNTIME_CONVERSATION_TTL_MINUTES). Chat's are temporary chats, out of
+ *  the user's sight; the runtime has no such mode, and lists each conversation
+ *  in the user's Copilot sidebar until it's deleted (§48 F140). So these go
+ *  half an hour after their last request, without waiting for another one, and
+ *  the session deletes them (AetherSession.discard). A later request replays the
+ *  whole history into a fresh one. Under M365_SAVE_HISTORY=1, which keeps them,
+ *  Chat's TTL applies. */
+const DEFAULT_RUNTIME_CONVERSATION_TTL_MINUTES = 30;
+export function runtimeConversationTtlMs(): number {
+  const minutes = Number(process.env.M365_RUNTIME_CONVERSATION_TTL_MINUTES);
+  if (Number.isFinite(minutes) && minutes > 0) return minutes * 60_000;
+  return process.env.M365_SAVE_HISTORY === "1" ? conversationTtlMs() : DEFAULT_RUNTIME_CONVERSATION_TTL_MINUTES * 60_000;
+}
+/** How often the pool looks for idle runtime conversations while it holds any. */
+const RUNTIME_SWEEP_MS = 60_000;
+/** Most conversations the pool keeps; past it the least recently used go first. */
 const MAX_CONVERSATIONS = 1000;
-/** Openings this long that M365 failed to keep teach the pool a size limit. */
+/** Openings at least this long that M365 turned out not to keep teach the pool
+ *  a size limit; a shorter one that went missing is treated as a one-off.
+ *  M365 kept a 420k-character opening and dropped a 540k one (§46 F125). */
 const UNKEPT_OPENING_MIN_CHARS = 200_000;
 
 export class SessionPool {
-  private conversations = new Map<string, ConversationState>();
+  /** Keyed by fingerprint (first user message + tool names, scoped to
+   *  sessionKey when given). Several can share one: two pi sessions opened with
+   *  "merhaba", parallel subagents given one prompt, a session resumed after
+   *  another started the same way. */
+  private conversations = new Map<string, ConversationState[]>();
   private sessionOptions: ModelSessionOptions;
-  /** Per model: the shortest answered opening whose history M365 lost, and when. */
+  /** Runs evictStale while the pool holds runtime conversations (RUNTIME_SWEEP_MS). */
+  private runtimeSweep: ReturnType<typeof setInterval> | null = null;
+  /** Per model: the shortest answered opening (chars, at least
+   *  UNKEPT_OPENING_MIN_CHARS) whose history M365 was later found not to have
+   *  kept, and when that was last seen. */
   private unkeptOpenings = new Map<string, { chars: number; at: number }>();
 
   constructor(sessionOptions: ModelSessionOptions = {}) {
     this.sessionOptions = sessionOptions;
   }
 
-  /** A conversation opened with a prompt this long is replayed whole every time.
-   *  The lesson lasts only as long as the pool's TTL, not the process. */
+  /** The longest turn M365 has been seen not to keep for `model` (§46 F125).
+   *  Turns are then cut under it (turnLimit, replay.ts), and a conversation that
+   *  opened with a turn this long is replayed (in parts) instead of continued: a
+   *  delta would land in an empty conversation. Whole replays on every request
+   *  are left only under M365_TURN_CHUNK_BYTES=0. The lesson lasts as long as an
+   *  idle conversation does (conversationTtlMs), so one loss can't shape every
+   *  long conversation for the life of the process. */
   unkeptOpeningChars(model: string): number {
     const lesson = this.unkeptOpenings.get(model);
     if (!lesson) return Infinity;
@@ -532,6 +620,9 @@ export class SessionPool {
     return lesson.chars;
   }
 
+  /** M365 lost the history of a conversation with `model` that an answered
+   *  `chars`-long prompt had opened. A shorter one than UNKEPT_OPENING_MIN_CHARS
+   *  is treated as a one-off. */
   noteUnkeptOpening(model: string, chars: number): void {
     if (chars < UNKEPT_OPENING_MIN_CHARS) return;
     this.unkeptOpenings.set(model, { chars: Math.min(chars, this.unkeptOpeningChars(model)), at: Date.now() });
@@ -540,58 +631,80 @@ export class SessionPool {
   /**
    * Resolve the conversation state for an incoming request.
    * Fingerprint is the hash of the first user message and the request's tool
-   * names — same opener and same tool set = same conversation.
+   * names — same opener and same tool set = same conversation family — scoped
+   * to the client's session key when it sends one (prompt_cache_key / user),
+   * and to the backend: a conversation on Chat can't continue on the agent
+   * runtime.
+   *
+   * A harness re-sends the whole history and only ever appends, so a
+   * continuation carries more messages than its conversation has sent, and at
+   * that position it echoes the conversation's last reply (replyKey). The echo
+   * tells apart conversations that share a fingerprint. Without a match it
+   * falls back only when the fingerprint has a single conversation, so a client
+   * that rewrites old replies still continues; with several, guessing would put
+   * one session's turn into another's thread.
    */
-  resolve(messages: ParsedMessage[], tools?: ChatBody["tools"]): ConversationState {
+  resolve(messages: ParsedMessage[], tools?: ChatBody["tools"], sessionKey?: string, backend: Backend = "chat"): ConversationState {
     this.evictStale();
 
-    const fingerprint = this.fingerprint(messages, tools);
-    const existing = this.conversations.get(fingerprint);
-
-    if (existing) {
-      // A request that carries no more messages than this conversation already
-      // sent is not its continuation (a harness re-sends the whole history and
-      // only ever appends). It's a new session that shares the first user message
-      // — two pi sessions opened with the same prompt, even in different
-      // directories — or a re-sent request. Either way it needs a FRESH M365
-      // conversation: reset() kept the conversationId, so the full prompt went
-      // into the old thread, and at equal length nothing reset at all and
-      // "Please continue." went there. Measured (Windows / pi, 30 runs of 2
-      // prompts): later sessions answered from earlier ones — "notlar.docx was
-      // already created and verified" in an empty directory — and the pass rate
-      // fell 7/10 → 4/10 → 3/10 over the sweep. The full prompt re-sends the
-      // whole history, so nothing the harness holds is lost.
-      const historyChanged = existing.sentMessageSnapshot !== undefined &&
-        existing.sentMessageSnapshot.some(
+    const fingerprint = this.fingerprint(messages, tools, sessionKey, backend);
+    const bucket = this.conversations.get(fingerprint) ?? [];
+    const candidates = bucket.filter((s) => s.activeRequests === 0 && messages.length > s.sentMessageCount);
+    const own = candidates.find((s) => s.lastReply !== null && s.lastReply === replyKey(messages[s.sentMessageCount]))
+      ?? (bucket.length === 1 ? candidates[0] : undefined);
+    if (own) {
+      const historyChanged = own.sentMessageSnapshot !== undefined &&
+        own.sentMessageSnapshot.some(
           (previous, index) => messageSnapshot(messages[index]) !== previous,
         );
-      if (messages.length <= existing.sentMessageCount || historyChanged) {
-        log.info(`Conversation ${fingerprint}: history changed or request is not an append-only continuation; starting a fresh M365 conversation with full history`);
-        existing.session.newConversation();
-        existing.sentMessageCount = 0;
-        existing.sentMessageSnapshot = undefined;
-        existing.pendingNote = null;
-        existing.lastPatchFailureCall = null;
-        existing.replayNext = false;
+      if (historyChanged) {
+        log.info(`Conversation ${fingerprint}: history prefix changed; starting a fresh M365 conversation with full history`);
+        own.session.newConversation();
+        own.sentMessageCount = 0;
+        own.sentMessageSnapshot = undefined;
+        own.pendingNote = null;
+        own.lastPatchFailureCall = null;
+        own.replayNext = false;
+        own.lastReply = null;
       }
-      existing.lastAccessedAt = Date.now();
-      return existing;
+      own.lastAccessedAt = Date.now();
+      return own;
     }
 
-    // New conversation
+    // Not a continuation of any of them: a new session that shares the first
+    // user message — two pi sessions opened with the same prompt, even in
+    // different directories — or a re-sent request. Either way it needs a FRESH
+    // M365 conversation, and the others stay as they are, because their sessions
+    // may still be running. Measured (Windows / pi, 30 runs of 2 prompts): joined
+    // to an earlier session's thread, later sessions answered from it —
+    // "notlar.docx was already created and verified" in an empty directory — and
+    // the pass rate fell 7/10 → 4/10 → 3/10 over the sweep. Resetting that thread
+    // instead (F84) broke the earlier session when it was still alive: two
+    // measurement jobs that ran at once threw each other's conversations away
+    // every turn (§52 F153). The full prompt re-sends the whole history, so nothing
+    // the harness holds is lost.
     this.evictOverflow();
-    log.info(`New conversation ${fingerprint}, ${this.conversations.size} active`);
+    const current = this.conversations.get(fingerprint) ?? [];
+    if (current.length) log.info(`Conversation ${fingerprint}: not a continuation of the ${current.length} on this first message, starting a fresh M365 conversation`);
+    else log.info(`New conversation ${fingerprint}, ${this.size} active`);
+    const runtime = backend !== "chat";
     const state: ConversationState = {
-      session: new ModelSession(this.sessionOptions),
+      session: runtime ? new AetherSession({ mode: backend }) : new ModelSession(this.sessionOptions),
       sentMessageCount: 0,
       pendingNote: null,
       lastPatchFailureCall: null,
+      chain: null,
+      lastReply: null,
       lastAccessedAt: Date.now(),
       openingChars: 0,
       openingAnswered: false,
       replayNext: false,
+      runtime,
+      activeRequests: 0,
     };
-    this.conversations.set(fingerprint, state);
+    current.push(state);
+    this.conversations.set(fingerprint, current);
+    this.scheduleRuntimeSweep();
     return state;
   }
 
@@ -604,36 +717,81 @@ export class SessionPool {
   // which costs a thread, not the answer. Names, not definitions: descriptions
   // can carry per-turn text. The system prompt would separate the title request
   // too, but it is the likelier place for a date, a time or a git status.
-  private fingerprint(messages: ParsedMessage[], tools?: ChatBody["tools"]): string {
+  //
+  // The client's session key, when it sends one, scopes all of that: Codex starts
+  // every session in a repo with the same environment message (and the same
+  // tools), and two Claude Code sessions can open with the same prompt, so
+  // without it they'd share one M365 conversation. Subagents share the parent's
+  // session key, so the first message and the tool names still have to be part
+  // of the key.
+  private fingerprint(messages: ParsedMessage[], tools?: ChatBody["tools"], sessionKey?: string, backend: Backend = "chat"): string {
     const firstUser = messages.find(m => m.role === "user");
     const text = firstUser ? getMessageContent(firstUser) : "";
     const toolNames = [...new Set((tools ?? []).map(t => t.function.name))].sort().join(",");
-    return simpleHash(`${toolNames}\n${text}`);
+    const key = `${toolNames}\n${text}`;
+    const scoped = sessionKey ? `${sessionKey}\u0000${key}` : key;
+    return simpleHash(backend === "chat" ? scoped : `${backend}\u0001${scoped}`);
   }
 
   private evictStale() {
     const now = Date.now();
     const ttl = conversationTtlMs();
-    for (const [key, state] of this.conversations) {
-      if (now - state.lastAccessedAt > ttl) {
-        log.info(`Evicting idle conversation ${key}`);
-        this.conversations.delete(key);
+    const runtimeTtl = runtimeConversationTtlMs();
+    for (const [key, bucket] of this.conversations) {
+      const live: ConversationState[] = [];
+      for (const s of bucket) {
+        if (s.activeRequests > 0 || now - s.lastAccessedAt <= (s.runtime ? runtimeTtl : ttl)) {
+          live.push(s);
+        } else {
+          s.session.close?.();
+        }
       }
+      if (live.length < bucket.length) log.info(`Evicting ${bucket.length - live.length} idle conversation(s) ${key}`);
+      if (live.length) this.conversations.set(key, live);
+      else this.conversations.delete(key);
+    }
+    this.scheduleRuntimeSweep();
+  }
+
+  /** Sweeps for idle runtime conversations while there are any, so they're
+   *  deleted on time even when no request comes (runtimeConversationTtlMs). */
+  private scheduleRuntimeSweep() {
+    const any = [...this.conversations.values()].some((bucket) => bucket.some((s) => s.runtime));
+    if (any && !this.runtimeSweep) {
+      this.runtimeSweep = setInterval(() => this.evictStale(), RUNTIME_SWEEP_MS);
+      this.runtimeSweep.unref?.();
+    } else if (!any && this.runtimeSweep) {
+      clearInterval(this.runtimeSweep);
+      this.runtimeSweep = null;
     }
   }
 
-  /** Make room for a NEW conversation; a request for a pooled one never evicts. */
+  /** Makes room for a new conversation; a request for a pooled one never evicts. */
   private evictOverflow() {
-    if (this.conversations.size < MAX_CONVERSATIONS) return;
-    const byAge = [...this.conversations].sort((a, b) => a[1].lastAccessedAt - b[1].lastAccessedAt);
-    for (const [key] of byAge.slice(0, this.conversations.size - MAX_CONVERSATIONS + 1)) {
+    const total = this.size;
+    if (total < MAX_CONVERSATIONS) return;
+    const all: Array<{ key: string; state: ConversationState }> = [];
+    for (const [key, bucket] of this.conversations) {
+      for (const state of bucket) {
+        if (state.activeRequests === 0) all.push({ key, state });
+      }
+    }
+    all.sort((a, b) => a.state.lastAccessedAt - b.state.lastAccessedAt);
+    for (const { key, state } of all.slice(0, total - MAX_CONVERSATIONS + 1)) {
       log.info(`Evicting conversation ${key} (pool full)`);
-      this.conversations.delete(key);
+      const bucket = this.conversations.get(key);
+      if (!bucket) continue;
+      const next = bucket.filter((s) => s !== state);
+      if (next.length) this.conversations.set(key, next);
+      else this.conversations.delete(key);
+      state.session.close?.();
     }
   }
 
   get size(): number {
-    return this.conversations.size;
+    let n = 0;
+    for (const bucket of this.conversations.values()) n += bucket.length;
+    return n;
   }
 }
 
@@ -645,9 +803,31 @@ function simpleHash(str: string): string {
   return String(hash);
 }
 
-/** M365 counted this turn's message as the conversation's first: its history is gone. */
+/** M365 counts this turn's message as its conversation's first
+ *  (`numUserMessagesInConversation` 1). On a follow-up turn that means the
+ *  history the proxy sent before is gone (§46 F125). */
 function conversationLost(stream: { throttle: { current: number; max: number } | null }): boolean {
   return stream.throttle?.current === 1;
+}
+
+/** The longest turn sent whole (replay.ts): M365_TURN_CHUNK_BYTES, or less once
+ *  M365 has failed to keep a shorter opening of this model's (`unkeptOpeningChars`).
+ *  The agent runtime takes a turn whole: it read 2M characters in one (§48). */
+function turnLimit(pool: SessionPool, model: string, chat = true): number {
+  if (!chat) return 0;
+  const configured = turnChunkBytes();
+  const unkept = pool.unkeptOpeningChars(model);
+  if (configured <= 0 || !Number.isFinite(unkept)) return configured;
+  return Math.min(configured, Math.floor(unkept * 0.75));
+}
+
+/** M365 failed the turn: `result: InternalError` and the message's `turnState:
+ *  Failed`. Such a turn still carries M365's canned "Sorry, I wasn't able to
+ *  respond to that…" as its content, which is no answer: GPT-6.2 Sol answers a
+ *  prompt over its ~270k-token input limit so on StreamHub (docs/hypotheses.md
+ *  §47 F128; Chathub untested). */
+function turnFailed(stream: { result?: { value: string } | null; turnState?: string | null }): boolean {
+  return stream.result?.value === "InternalError" && stream.turnState === "Failed";
 }
 
 /** M365 ended the turn `Success` without answering: no text, no error code, and
@@ -657,18 +837,27 @@ function conversationLost(stream: { throttle: { current: number; max: number } |
  *  (StreamHub's default) or the paid scenario. Sent again it comes back the same
  *  (11 of 11 turns over StreamHub, 5 of 5 over Chathub, Nov 23 2026; hypotheses
  *  §61 F170, F171, issue #150). */
-function progressOnlyTurn(stream: {
-  result?: { value: string; errorCode?: string } | null;
-  hasContent: boolean;
-  fullText?: string;
-  images?: unknown[] | null;
-  reasoning?: string | null;
-  contentOrigin?: string | null;
-}): boolean {
+function progressOnlyTurn(stream: TurnStream): boolean {
   return stream.result?.value === "Success" && !stream.result.errorCode &&
     !stream.hasContent && !stream.fullText && (stream.images?.length ?? 0) === 0 &&
     !stream.reasoning && stream.contentOrigin === "EarlyProgress";
 }
+
+/** Could the head of a live stream still be that canned text? Like
+ *  couldBePriorityAccessPrefix: hold it back until it can't. */
+const FAILED_TURN_TEXT = "sorry, i wasn't able to respond to that";
+function couldBeFailedTurnText(text: string): boolean {
+  const t = text.replace(/[\u2018\u2019]/g, "'").trimStart().toLowerCase().slice(0, FAILED_TURN_TEXT.length);
+  return !t || FAILED_TURN_TEXT.startsWith(t) || t.startsWith(FAILED_TURN_TEXT);
+}
+
+/** What a session's run() streams for one turn. */
+type TurnStream = CopilotStream;
+/** How sending a long turn's parts went (sendParts in handleChatCompletion). */
+type PartsOutcome = null | "lost" | { refused: TurnStream; label: string } | { error: Response };
+
+/** Requests sent in parts can re-send them: the plan, then one re-send. */
+const MAX_PARTS_SENDS = 2;
 
 /** Parse a tool-mode reply, with the document guard applied.
  *
@@ -677,6 +866,8 @@ function progressOnlyTurn(stream: {
  *  simplified README") would get its own answer executed as shell. That shape
  *  (multiple fences + prose) comes back as plain text instead — unless the reply
  *  OPENS with a tool call, which makes it an action with a speculative tail (#33).
+ *  A single call is never reclassified, unless M365_LONG_ANSWER_GUARD=1 (off by
+ *  default): then a long structured answer that ENDS in one example call is text.
  *
  *  This runs BEFORE the give-up checks, because a document runs nothing. It used
  *  to run after them, so a refusal that came with "run these yourself" fences —
@@ -833,6 +1024,36 @@ function collapseExactRepeatedToolReply(
   return first;
 }
 
+/** M365's web client renders `<File>notlar.docx</File>` as a file chip, and its
+ *  models write that markup into answers: 58 times in the 245 distinct final
+ *  answers of the pi transcripts (Oct 2–5), plus `<document>`, `<Files>`,
+ *  `<file>`, `<FILE>` and "< File>". An API client shows the raw tags, so a prose
+ *  answer gets the bare name. Code is left as it is: closed and unclosed
+ *  backtick/tilde fenced blocks, and inline code (`<file>a.txt</file>` written
+ *  as an example of the markup). */
+export function plainFileNames(text: string): string {
+  const parts = text.split(/(\r?\n)/);
+  let fence: { ch: "`" | "~"; len: number } | null = null;
+  for (let i = 0; i < parts.length; i += 2) {
+    const line = parts[i];
+    if (fence) {
+      const close = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (close && close[1][0] === fence.ch && close[1].length >= fence.len) fence = null;
+      continue;
+    }
+    const open = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (open && (open[1][0] === "~" || !open[2].includes("`"))) {
+      fence = { ch: open[1][0] as "`" | "~", len: open[1].length };
+      continue;
+    }
+    parts[i] = line.replace(
+      /(`+)[^\n]*?\1|<\s*(file|files|document)\s*>([^<>\n]{1,200}?)<\/\s*\2\s*>/gi,
+      (m, code, _tag, name) => (code ? m : name),
+    );
+  }
+  return parts.join("");
+}
+
 // --- Delta message formatting ---
 
 /** Format the messages new since the last turn. `history` is the whole request:
@@ -866,11 +1087,34 @@ export function formatDeltaMessages(messages: ParsedMessage[], history: ParsedMe
  * The SessionPool routes each conversation to its own ModelSession.
  */
 export async function handleChatCompletion(
-  body: ChatBody,
+  request: ChatBody,
   pool: SessionPool,
-  opts: { signal?: AbortSignal } = {},
+  opts: { signal?: AbortSignal; userAgent?: string | null } = {},
 ): Promise<Response> {
-  const conv = pool.resolve(body.messages, body.tools);
+  // copilot-api's Codex tool tips contradict the shell routing; Claude Code's and
+  // Codex's identity lines and reminders read as injections (M365_HARNESS_PROMPT,
+  // see harness.ts).
+  const promptMode = harnessPromptMode(opts.userAgent);
+  const tipless = stripGatewayToolTipsFromMessages(request.messages);
+  const body: ChatBody = {
+    ...request,
+    messages: promptMode === "off" ? tipless : cleanHarnessMessages(tipless),
+    tools: promptMode === "lean" ? leanHarnessTools(request.tools) : request.tools,
+  };
+  if (promptMode !== "off") log.debug(`Harness prompt: ${promptMode}`);
+  // The model ID names a backend: Chat, or the agent runtime's Cowork / Code (core backends.ts).
+  const route = resolveModelRoute(request.model);
+  if (route.error) {
+    log.info(`Model ${request.model}: ${route.error}`);
+    return jsonResponse(400, { error: { message: route.error, type: "invalid_request_error", code: "model_backend_not_enabled", param: "model" } });
+  }
+  // Chat's throttle, priority-access budgets, tool agent and Bing plugin don't apply to the agent runtime.
+  const chat = route.backend === "chat";
+  const noteOutcome = (throttled: boolean, cid: string) => { if (chat) noteRequestOutcome(throttled, cid); };
+  const conv = pool.resolve(body.messages, body.tools, body.prompt_cache_key ?? body.user, route.backend);
+  conv.activeRequests++;
+  let handedToStream = false;
+  try {
   const { session } = conv;
   const restoreContext = requestsContextRestore(body.messages);
   if (restoreContext) {
@@ -883,22 +1127,14 @@ export async function handleChatCompletion(
     conv.servedModel = undefined;
     log.info("RESTORECONTEXT: starting a fresh upstream conversation and replaying available context");
   }
+  // The harness saved a long command to a script (longCommandAsScript); run it.
+  const last = body.messages[body.messages.length - 1];
+  const run = conv.chain && last?.role === "tool" && last.tool_call_id === conv.chain.writeId ? conv.chain.run : null;
+  if (conv.chain && !run) conv.pendingNote = null; // its note says the script ran
+  conv.chain = null;
   const hasTools = body.tools && body.tools.length > 0 && body.tool_choice !== "none";
-  const requestedModel = body.model;
-
-  // A reply that streamed before M365's count showed the history was lost, or a
-  // conversation opened with a history M365 already failed to keep: replay the
-  // whole request in a fresh conversation instead of sending a delta into an
-  // empty one.
-  const unkeptOpeningChars = pool.unkeptOpeningChars(requestedModel);
-  if (conv.sentMessageCount > 0 && (conv.replayNext || conv.openingChars >= unkeptOpeningChars)) {
-    log.info(conv.replayNext
-      ? "M365 lost this conversation's history last turn: replaying the whole history in a fresh conversation"
-      : `This conversation opened with ${conv.openingChars} chars, too long for M365 to keep (${unkeptOpeningChars} wasn't): replaying the whole history`);
-    session.newConversation();
-    conv.sentMessageCount = 0;
-    conv.replayNext = false;
-  }
+  const requestedModel = route.model;
+  const turnOptions = { reasoningEffort: body.reasoning_effort };
 
   // Priority access (§15, §24 F55, §26, issue #18). Once a budget is used up
   // every turn on it is refused until the reset, so don't start one: serve the
@@ -907,26 +1143,40 @@ export async function handleChatCompletion(
   // 429 here. A refused turn costs no allowance, but it does cost an M365 turn
   // and often a fresh conversation — what the account's thread-rate throttle
   // counts.
-  const requestedBudget = meteredBudgetOf(requestedModel);
-  const knownExhaustion =
-    activePriorityAccessExhaustion(DAILY_TURN_LIMIT_KEY) ??
-    activePriorityAccessExhaustion(requestedBudget ?? requestedModel);
-  const fallbackModel =
-    knownExhaustion && requestedBudget && knownExhaustion.scope !== "account"
-      ? priorityAccessFallbackModel(requestedBudget)
-      : null;
+  const requestedBudget = chat ? meteredBudgetOf(requestedModel) : null;
+  const knownExhaustion = chat
+    ? activePriorityAccessExhaustion(DAILY_TURN_LIMIT_KEY) ?? activePriorityAccessExhaustion(requestedBudget ?? requestedModel)
+    : null;
+  const fallbackModel = knownExhaustion && requestedBudget && knownExhaustion.scope !== "account" ? priorityAccessFallbackModel(requestedBudget) : null;
   if (knownExhaustion && !fallbackModel) {
     log.info(`Priority access exhausted (${knownExhaustion.window}) until ${knownExhaustion.resetsAt.toISOString()} — 429 without contacting M365`);
     return priorityAccessResponse(knownExhaustion, requestedModel);
   }
   let model = fallbackModel ?? requestedModel;
   if (fallbackModel) log.info(`Priority access exhausted until ${knownExhaustion!.resetsAt.toISOString()} — serving ${requestedModel} with ${fallbackModel} (${PRIORITY_ACCESS_FALLBACK_ENV[requestedBudget!]})`);
-  if (conv.servedModel && conv.servedModel !== model) {
+  if (!run && conv.servedModel && conv.servedModel !== model) {
     // The conversation was being served by another model (e.g. Opus 5.5 before
     // the fallback): continue in a fresh M365 conversation with the full history.
     log.info(`Conversation switches model ${conv.servedModel} → ${model}: fresh conversation, full history`);
     session.newConversation();
     conv.sentMessageCount = 0;
+    conv.lastReply = null;
+  }
+
+  // A follow-up that M365 can't have context for: the reply to the last request
+  // streamed before the proxy saw M365 had lost the history (replayNext), or the
+  // conversation opened with a history at least as long as one M365 has already
+  // failed to keep (§46 F125). A delta would land in an empty conversation, so
+  // replay the whole history in a fresh one.
+  const unkeptOpeningChars = pool.unkeptOpeningChars(model);
+  if (!run && conv.sentMessageCount > 0 && (conv.replayNext || conv.openingChars >= unkeptOpeningChars)) {
+    log.info(conv.replayNext
+      ? "M365 lost this conversation's history last turn: replaying the whole history in a fresh conversation"
+      : `This conversation opened with ${conv.openingChars} chars, too long for M365 to keep (${unkeptOpeningChars} wasn't kept): replaying the whole history in a fresh conversation`);
+    session.newConversation();
+    conv.sentMessageCount = 0;
+    conv.replayNext = false;
+    conv.lastReply = null;
   }
 
   // Which requests carry the declarative tool agent. GPT-the-chat-model won't
@@ -955,7 +1205,7 @@ export async function handleChatCompletion(
       args[0] = restoredContextMessages(body.messages, args[4]);
     }
     const formatted = formatCoreMessages(...args);
-    if (!hasTools || ![
+    if (!hasTools || args[2] === "none" || ![
       "Gpt_6_Reasoning",
       "Gpt_6_Sol_Reasoning",
       "Gpt_61_Sol_Reasoning",
@@ -972,13 +1222,22 @@ export async function handleChatCompletion(
   // Framing default follows the MODEL (defaultFramingForModel): the Claude,
   // GPT-6 and GPT-6 Sol tones get a user-voice relay (Sonnet reads the
   // `<system>`-tagged baseline as an injected prompt; on Opus it trips the
-  // jailbreak classifier). Opus, Sonnet 4.6, GPT-6, GPT-6 Sol and GPT-6.1 Sol get the
-  // turn-saving `relay_batch` (§24 F60, §25, §27, §28); Sonnet 5 and Sonnet 5.5 plain `relay`. The
-  // rest keep the bench-tuned `baseline`.
+  // jailbreak classifier). Opus, Sonnet 4.6, GPT-6, GPT-6 Sol, GPT-6.1 Sol and
+  // GPT-5.6 Think Deeper get the turn-saving `relay_batch` (§24 F60, §25, §27, §28, §58 F159);
+  // Sonnet 5 and Sonnet 5.5 plain `relay`. The rest keep the bench-tuned `baseline`.
   // Keyed on the model, not the tone, because one tone can serve two models.
-  // M365_FRAMING_* still wins.
-  let framingVariant = currentFramingVariant(defaultFramingForModel(model));
-  let useToolAgent = requestUsesAgent(model, !!hasTools);
+  // M365_FRAMING_* still wins. Every agent-runtime turn is agent-less, so a model
+  // with no default of its own there gets relay_batch, the user-voice framing
+  // agent-less GPT models need (not the `<system>`-tagged baseline).
+  let framingVariant = currentFramingVariant(defaultFramingForModel(model) ?? (chat ? undefined : "relay_batch"));
+  let useToolAgent = chat && requestUsesAgent(model, !!hasTools);
+
+  // A turn too long for M365 to keep goes up in parts (replay.ts): these are
+  // sent ahead of `text`, which carries the request.
+  let pendingParts: string[] = [];
+  // The parts carry the whole history (formatWhole), not a long delta.
+  let partsCarryHistory = false;
+  const partsNote = () => (pendingParts.length > 0 ? `, parts=${pendingParts.length + 1}` : "");
 
   // A bare nudge ("Please continue.", a forcing retry) carries no <tools> block,
   // and the model is then right to answer that it cannot act without one —
@@ -1003,24 +1262,37 @@ export async function handleChatCompletion(
   // so we only need to send new messages after the first turn.
   const isFirstTurn = session.turnCount === 0;
   const convId = session.conversationId;
-  // Every prompt carrying the whole history: the opening and each re-send of it.
-  // A turn sending one needs nothing from M365's memory; any other continues it.
+  // Every prompt that carries the whole history in one turn (the opening, and
+  // each re-send of it). A turn that sends one needs nothing from M365's memory;
+  // any other turn, the last of a history sent in parts included, continues the
+  // conversation and relies on M365 still holding it.
   const wholePrompts = new Set<string>();
+  // The whole history for a fresh conversation, planned in parts when it's too
+  // long for one turn (cut shorter once M365 has failed to keep a long opening
+  // of this model's), with `then` after it. RESTORECONTEXT rewrites the request
+  // into a recovered-history prompt before planning it.
   const formatWhole = (variant = framingVariant, then?: string | null): string => {
-    const whole = formatMessages(body.messages, body.tools, body.tool_choice, session.conversationId, variant);
-    const prompt = then ? `${whole}\n\n${then}` : whole;
-    wholePrompts.add(prompt);
+    const messages = restoreContext ? restoredContextMessages(body.messages, variant) : body.messages;
+    const plan = planFullPrompt(messages, body.tools, body.tool_choice, session.conversationId, variant, turnLimit(pool, model, chat), formatMessages);
+    pendingParts = plan.parts;
+    partsCarryHistory = plan.parts.length > 0;
+    const prompt = then ? `${plan.final}\n\n${then}` : plan.final;
+    if (plan.parts.length === 0) wholePrompts.add(prompt);
     return prompt;
   };
   await localChatEvent(convId, "ENTRA", model,
     body.messages.slice(conv.sentMessageCount || 0).filter(m => m.role !== "system"));
   let text: string;
   // Images and files ride on the message that carries their text (core image-input.ts, file-upload.ts).
-  let inputAttachments: string[];
-  if (restoreContext || isFirstTurn || conv.sentMessageCount === 0) {
+  let inputAttachments: string[] = [];
+  if (run) {
+    text = "";
+    log.info(`Running the saved long command: ${trunc(run.function.arguments, 200)} (no M365 turn), cid=${convId}`);
+  } else if (isFirstTurn || conv.sentMessageCount === 0) {
     text = formatWhole();
     inputAttachments = restoreContext ? [] : attachmentUrls(body.messages);
-    log.info(`Chat completion: model=${model}, stream=${body.stream}, messages=${body.messages.length}, turn=${session.turnCount}, mode=full, cid=${convId}`);
+    const chars = pendingParts.reduce((n, p) => n + p.length, text.length);
+    log.info(`Chat completion: model=${model}${chat ? "" : ` (${route.backend})`}, stream=${body.stream}, messages=${body.messages.length}, turn=${session.turnCount}, mode=full, chars=${chars}${partsNote()}, cid=${convId}`);
   } else {
     const newMessages = body.messages.slice(conv.sentMessageCount);
     inputAttachments = attachmentUrls(newMessages);
@@ -1059,15 +1331,18 @@ export async function handleChatCompletion(
         text = `${conv.pendingNote}\n\n${text}`;
         log.info("Prepended the only-the-first-call-ran note (last reply was partly executed)");
       }
-      log.info(`Chat completion: model=${model}, stream=${body.stream}, messages=${body.messages.length}, new=${newMessages.length}, turn=${session.turnCount}, mode=delta, cid=${convId}`);
+      const plan = planText(text, turnLimit(pool, model, chat));
+      pendingParts = plan.parts;
+      text = plan.final;
+      log.info(`Chat completion: model=${model}${chat ? "" : ` (${route.backend})`}, stream=${body.stream}, messages=${body.messages.length}, new=${newMessages.length}, turn=${session.turnCount}, mode=delta${partsNote()}, cid=${convId}`);
     } else {
       // No meaningful new content to send — nudge M365 to continue, with the
-      // tool block when this is a tool request.
+      // tool block when this is a tool request (a bare nudge loses <tools>).
       text = hasTools ? toolNudge("Please continue.") : "Please continue.";
-      log.info(`Chat completion: model=${model}, stream=${body.stream}, messages=${body.messages.length}, turn=${session.turnCount}, mode=retry, cid=${convId}`);
+      log.info(`Chat completion: model=${model}${chat ? "" : ` (${route.backend})`}, stream=${body.stream}, messages=${body.messages.length}, turn=${session.turnCount}, mode=retry, cid=${convId}`);
     }
   }
-  conv.pendingNote = null; // one turn only: consumed above, or stale
+  if (!run) conv.pendingNote = null; // one turn only: consumed above, or stale (kept past the script run)
 
   log.debug("Formatted prompt:", trunc(text, 1000));
 
@@ -1087,17 +1362,24 @@ export async function handleChatCompletion(
   let lastScores: Record<string, number> | null | undefined;
   let lastTurnCount: number | null | undefined;
   let lastMetering: Record<string, number> | null | undefined;
-  // The lost-history re-send, at most once per request (forcing turns run it again).
+  // What the agent runtime charged for this request's turns, in Copilot credits.
+  let requestCredits: number | null = null;
+  // The lost-history re-send in runBuffered, at most once per request: produce()'s
+  // forcing and repair turns run it again, into the same conversation.
   let historyResent = false;
-
-  // `onDelta` (when provided) forwards each text delta to the caller AS IT ARRIVES,
-  // for live incremental streaming. It's safe to forward without ever retracting:
-  // runBuffered only retries on an EMPTY attempt (Disengaged, dead-agent, throttle),
-  // and an empty attempt emits no deltas — so a forwarded delta always belongs to the
-  // one attempt that produced content and is never re-sent by a subsequent retry.
-  // The model's chain of thought: every turn's in this request, in order. The
-  // streaming render sends each piece as it arrives, tool turns included.
-  // M365_NO_REASONING=1 leaves it out.
+  // Parts went up in this request that the conversation keeps but the request
+  // won't record as sent: a history's, or a refused part (see failedRequest in produce()).
+  let partsWentUp = false;
+  // How often this request has sent a long turn's parts: each time is n turns.
+  let partsSends = 0;
+  // The live stream's gate (set by the streaming render): whether any text has
+  // reached the client, and a way to drop what it still holds back.
+  let liveGate: { released: () => boolean; discard: () => void } | null = null;
+  // The model's chain of thought, returned as `reasoning_content`: every turn's
+  // in this request, in order, a retry's and a forcing turn's included (a long
+  // turn's parts are only acknowledged, so not theirs). The streaming render
+  // sets `liveReasoning` to send each piece as it arrives, tool turns included,
+  // whose text is held back. M365_NO_REASONING=1 leaves it out.
   let reasoning = "";
   let liveReasoning: ((delta: string) => void) | null = null;
   const reasoningSink = (): ((delta: string) => void) | undefined => {
@@ -1111,7 +1393,92 @@ export async function handleChatCompletion(
       liveReasoning?.(delta);
     };
   };
+  // M365_AVOID_THROTTLING=1: wait until the account's turn bucket can afford a
+  // turn (turn-budget.ts, hypotheses §37). A pi session is one long thread, but
+  // every turn in it draws on the same bucket as a bench sweep (F58), so a busy
+  // enough session runs it dry and then sits out a throttle of about an hour.
+  // Every upstream turn passes here, the forcing retries and a long turn's parts
+  // included; run() calls the same wait before its reconnect. An unstreamed
+  // request gets one allowance for all of them: its client gives up on headers
+  // after 5 minutes.
+  let budgetWaitedMs = 0;
+  const waitForBudget = async (): Promise<{ waitedMs: number }> => {
+    if (!chat) return { waitedMs: 0 }; // the agent runtime isn't under Chat's throttle
+    const maxWaitMs = body.stream ? undefined : Math.max(0, UNSTREAMED_BUDGET_WAIT_LIMIT_MS - budgetWaitedMs);
+    const waited = await awaitTurnBudget({ signal: opts.signal, maxWaitMs });
+    budgetWaitedMs += waited?.waitedMs ?? 0;
+    return waited;
+  };
 
+  /**
+   * Send the parts of a turn too long for M365 to keep (replay.ts), each a turn
+   * of its own that the model only acknowledges; nothing of them reaches the
+   * client. Null once every part is acknowledged. Otherwise:
+   * - "lost": a part found the conversation's history gone (with `checkLost`);
+   * - `refused`: M365 didn't acknowledge a part (a failed or refused turn,
+   *   Disengaged, an apology, a priority-access refusal), for runBuffered to
+   *   judge like any turn: its fallbacks and retries apply to parts too;
+   * - `error`: the request ends. The conversation is dropped for a fresh one
+   *   when it may hold part of the turn: always for a history's parts, and for a
+   *   long delta's once one of them went up.
+   */
+  async function sendParts(parts: string[], carriesHistory: boolean, checkLost: boolean): Promise<PartsOutcome> {
+    for (let i = 0; i < parts.length; i++) {
+      const label = `part ${i + 1} of ${parts.length + 1}`;
+      // A delta's conversation still holds the whole history until one of its parts goes up.
+      const drop = () => { if (carriesHistory || i > 0) session.newConversation(); };
+      log.info(`Sending ${label} of a long turn (${parts[i].length} chars), cid=${session.conversationId}`);
+      try {
+        await waitForBudget();
+      } catch (err: any) {
+        drop();
+        if (err instanceof TurnBudgetHold) return { error: turnBudgetHoldResponse(err) };
+        return { error: jsonResponse(502, { error: { message: err.message, type: "upstream_error" } }) };
+      }
+      let stream: TurnStream;
+      try {
+        // The final turn's agent-ness: a change of it would open another M365 session (ModelSession.run).
+        stream = await session.run(parts[i], model, opts.signal, useToolAgent, [], waitForBudget, turnOptions);
+        for await (const _ack of stream) { /* acknowledged, not forwarded */ }
+      } catch (err: any) {
+        session.newConversation();
+        if (err instanceof TurnBudgetHold) return { error: turnBudgetHoldResponse(err) };
+        return { error: jsonResponse(502, { error: { message: err.message, type: "upstream_error" } }) };
+      }
+      if (opts.signal?.aborted) {
+        session.newConversation();
+        return { error: jsonResponse(499, { error: { message: "client closed the request", type: "client_closed" } }) };
+      }
+      log.info(`Reply to ${label}: ${JSON.stringify(trunc(stream.fullText ?? "", 120))}`);
+      if (stream.result?.value === "Throttled") {
+        noteOutcome(true, session.conversationId);
+        drop(); // a throttled turn processed nothing
+        log.info(`Upstream Throttled on ${label} (${stream.result.errorCode ?? "no errorCode"}) — 429, no retry`);
+        return { error: throttledResponse(stream.result) };
+      }
+      if (
+        (stream.result && stream.result.value !== "Success") || turnFailed(stream) ||
+        stream.messageType === "Disengaged" || stream.apology || stream.contentOrigin === "Apology" ||
+        priorityAccessExhaustionOf(stream.result, stream.fullText)
+      ) {
+        log.info(`M365 didn't acknowledge ${label} of a long turn (${stream.result?.value ?? "no result"}${stream.messageType ? `, ${stream.messageType}` : ""})`);
+        return { refused: stream, label };
+      }
+      // Each part adds a message: a count of 1 on a long delta's first part, or
+      // on any later part, means M365 no longer holds what came before (§46 F125).
+      if (checkLost && conversationLost(stream) && (i > 0 || !carriesHistory)) return "lost";
+    }
+    return null;
+  }
+
+  // `onDelta` (when provided) forwards each text delta to the caller AS IT ARRIVES,
+  // for live incremental streaming. It's safe to forward without ever retracting:
+  // runBuffered only retries on an EMPTY attempt (Disengaged, dead-agent, throttle)
+  // or one stopped before any of it was forwarded (a lost conversation), so a
+  // forwarded delta always belongs to the one attempt that produced the answer and
+  // is never re-sent by a subsequent retry.
+  // `forcing` marks produce()'s forcing and repair turns: if M365 turns out to have
+  // lost the conversation, their instruction follows the whole history re-sent.
   async function runBuffered(
     onDelta?: (delta: string) => void,
     { forcing = false }: { forcing?: boolean } = {},
@@ -1129,7 +1496,7 @@ export async function handleChatCompletion(
     // starting fresh turns into the throttle and let it self-heal (H-R1). This
     // replaced the old auto-reauth, which didn't clear the throttle and raised our
     // detection profile. A single long pi thread never trips the trigger.
-    await awaitDegradationBackoff();
+    if (chat) await awaitDegradationBackoff();
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
       // A <tool_response> the model writes after a real call is a stop sequence
       // (truncateAtFabricatedToolResponse), but the cut in produce() only runs
@@ -1145,44 +1512,88 @@ export async function handleChatCompletion(
       // M365_NO_EARLY_STOP=1 waits for the turn to end instead.
       const earlyStop = hasTools && !process.env.M365_NO_EARLY_STOP ? new AbortController() : null;
       const stopAfter = earlyStopAfter();
-      // A whole-history prompt opens (or re-opens) the M365 conversation; any
-      // other turn continues it and relies on M365 still holding the history.
-      const opening = wholePrompts.has(text);
+      // An attempt that sends the whole history, in this one turn or in parts
+      // ahead of it, opens the M365 conversation (or re-opens it). Not
+      // `session.turnCount === 0`: a request that failed after its turn leaves a
+      // count with nothing recorded as sent, so the next one sends the whole
+      // history into that conversation, and refreshAgent() zeroes the count of a
+      // conversation that goes on.
+      const opening = wholePrompts.has(text) || (pendingParts.length > 0 && partsCarryHistory);
       if (opening) {
-        conv.openingChars = text.length;
+        // The longest turn that carries the history: M365 keeps a turn up to a size (§46 F125).
+        conv.openingChars = pendingParts.reduce((n, p) => Math.max(n, p.length), text.length);
         conv.openingAnswered = false;
       }
-      const lostStop = opening || historyResent ? null : new AbortController();
+      // A turn too long for M365 to keep: its parts go first, each a turn of its own.
+      let refused: { refused: TurnStream; label: string } | null = null;
+      if (pendingParts.length > 0) {
+        const parts = pendingParts;
+        const carriesHistory = partsCarryHistory;
+        pendingParts = [];
+        partsCarryHistory = false;
+        const maxTurns = maxTurnParts();
+        if (parts.length + 1 > maxTurns) {
+          log.info(`A long turn needs ${parts.length + 1} M365 turns, over M365_MAX_TURN_PARTS (${maxTurns}) — 400`);
+          return { error: tooManyPartsResponse(parts.length + 1, maxTurns) };
+        }
+        if (++partsSends > MAX_PARTS_SENDS) {
+          log.info(`Not sending this long turn's ${parts.length} parts a third time — 502`);
+          return { error: jsonResponse(502, { error: { message: "M365 Copilot failed this long conversation twice; its parts weren't sent a third time.", type: "upstream_error" } }) };
+        }
+        const sent = await sendParts(parts, carriesHistory, !historyResent);
+        if (carriesHistory && sent !== "lost" && !(sent && "error" in sent)) partsWentUp = true;
+        if (sent === "lost") {
+          historyResent = true;
+          if (opening || conv.openingAnswered) pool.noteUnkeptOpening(model, conv.openingChars);
+          log.info(`M365 has lost this conversation's history (its longest turn was ${conv.openingChars} chars): re-sending the whole request in a fresh conversation`);
+          session.newConversation();
+          text = formatWhole(framingVariant, forcingPrompt);
+          inputAttachments = attachmentUrls(body.messages);
+          originalText = text;
+          attempt--;
+          continue;
+        }
+        if (sent && "error" in sent) return { error: sent.error };
+        if (sent) refused = sent;
+        else if (opening) conv.openingAnswered = true; // M365 took the history's parts
+      }
+      // Only a turn that carries the whole history itself needs nothing from
+      // M365's memory. Any other turn, the last of a history sent in parts
+      // included, relies on M365 still holding the conversation.
+      const needsMemory = !refused && !wholePrompts.has(text);
+      // Stops such a turn if M365 turns out to have lost the conversation
+      // (below). Once the request has re-sent the history, a later turn runs as is.
+      const lostStop = needsMemory && !historyResent ? new AbortController() : null;
       const signals = [opts.signal, earlyStop?.signal, lostStop?.signal].filter((s): s is AbortSignal => s !== undefined);
       const signal = signals.length <= 1 ? signals[0] : AbortSignal.any(signals);
-      let copilotStream;
-      try {
-        // M365_AVOID_THROTTLING=1: wait until the account's turn bucket can
-        // afford this turn (turn-budget.ts, hypotheses §37). A pi session is one
-        // long thread, but every turn in it draws on the same bucket as a bench
-        // sweep (F58), so a busy enough session runs it dry and then sits out a
-        // throttle of about an hour. Every upstream turn passes here, the
-        // forcing retries included; run() calls the same wait before its reconnect.
-        const waitForBudget = () => awaitTurnBudget({ signal: opts.signal, maxWaitMs: body.stream ? undefined : UNSTREAMED_BUDGET_WAIT_LIMIT_MS });
-        await waitForBudget();
-        // Only attach the tool-calling agent when the request actually has tools.
-        // The agent overrides `tone` (forces GPT-5), so tool-less requests must
-        // skip it to reach the model the tone selects (e.g. Claude). See
-        // ModelSession.run / docs H8.6.
-        copilotStream = await session.run(text, model, signal, useToolAgent, inputAttachments, waitForBudget, { onReasoning: reasoningSink() });
-      } catch (err: any) {
-        if (err instanceof TurnBudgetHold) return { error: turnBudgetHoldResponse(err) };
-        return { error: jsonResponse(502, { error: { message: err.message, type: "upstream_error" } }) };
+      // A part M365 didn't acknowledge stands for this attempt's turn: the final
+      // turn isn't sent, and the checks below judge the part instead.
+      let copilotStream: TurnStream;
+      if (refused) {
+        copilotStream = refused.refused;
+      } else {
+        try {
+          await waitForBudget();
+          // Only attach the tool-calling agent when the request actually has tools.
+          // The agent overrides `tone` (forces GPT-5), so tool-less requests must
+          // skip it to reach the model the tone selects (e.g. Claude). See
+          // ModelSession.run / docs H8.6.
+          copilotStream = await session.run(text, model, signal, useToolAgent, inputAttachments, waitForBudget, { ...turnOptions, onReasoning: reasoningSink() });
+        } catch (err: any) {
+          if (err instanceof TurnBudgetHold) return { error: turnBudgetHoldResponse(err) };
+          return { error: jsonResponse(502, { error: { message: err.message, type: "upstream_error" } }) };
+        }
       }
 
       let fullText = "";
       let tagAt = -1; // where the invented <tool_response> starts, once seen
-      let forwarded = false;
-      try {
+      let forwarded = false; // some of this attempt's text has reached the client
+      if (!refused) try {
         for await (const delta of copilotStream) {
           if (lostStop?.signal.aborted) continue;
-          // On StreamHub the count arrives ahead of the reply; stop before any
-          // of a reply written without context reaches the client.
+          // M365 has lost this conversation (see below). On StreamHub its message
+          // count arrives ahead of the reply, so the turn stops before any of a
+          // reply written without context reaches the client.
           if (lostStop && !forwarded && conversationLost(copilotStream)) {
             lostStop.abort();
             continue;
@@ -1217,7 +1628,8 @@ export async function handleChatCompletion(
       // a retry. Render the image(s) into the response instead, and (for streaming)
       // emit the markdown as a trailing delta so the client isn't left with nothing.
       fullText = await sanitizeImagePayloads(fullText);
-      const images = copilotStream.images ?? [];
+      // A part's images are no answer.
+      const images = refused ? [] : copilotStream.images ?? [];
       if (images.length > 0) {
         const imageMd = await renderImagesMarkdown(images);
         if (imageMd) {
@@ -1233,16 +1645,37 @@ export async function handleChatCompletion(
       lastScores = copilotStream.scores;
       lastTurnCount = copilotStream.turnCount;
       lastMetering = copilotStream.metering;
-      // The classifier scores reach clients only as `usage` extension fields, which
-      // a gateway (and most harnesses) drop. Writing them here is what lets an
-      // experiment watch how close a prompt sits to Disengaged in this log.
+      if (!refused && typeof copilotStream.credits === "number") {
+        requestCredits = Math.round(((requestCredits ?? 0) + copilotStream.credits) * 1e6) / 1e6;
+      }
+      // The classifier scores reach clients only as `usage` extension fields,
+      // which a gateway drops; experiments read them from the debug log instead.
       if (lastScores && Object.keys(lastScores).length > 0) {
         log.info(`Turn scores: ${Object.entries(lastScores).map(([k, v]) => `${k}=${v}`).join(" ")}${lastMessageType ? ` (${lastMessageType})` : ""}, cid=${session.conversationId}`);
       }
       // The chain of thought says why a model refused a framing (API doc §6).
-      if (copilotStream.reasoning) {
+      if (!refused && copilotStream.reasoning) {
         log.info(`Chain of thought (${copilotStream.reasoning.length} chars): ${JSON.stringify(trunc(copilotStream.reasoning, 400))}`);
       }
+
+      // No text at all: the dead agent route's signature (below), unlike a failed
+      // turn, which carries M365's canned apology.
+      const empty = !copilotStream.hasContent && fullText.length === 0;
+      // A failed turn's canned apology is no answer: below it counts as an empty
+      // `InternalError`, which is re-sent in a fresh conversation, and isn't
+      // returned as the model's reply.
+      const failed = turnFailed(copilotStream);
+      if (failed) {
+        log.info(`Turn failed (InternalError, turnState Failed): ${JSON.stringify(trunc(fullText, 120))} is not an answer`);
+        // What already reached the client can't be taken back, and a retry would add to it.
+        if (liveGate?.released()) {
+          return { error: jsonResponse(502, { error: { message: "M365 Copilot failed this turn after part of its reply had streamed (InternalError, turnState Failed).", type: "upstream_error" } }) };
+        }
+        liveGate?.discard(); // so the retry's answer streams live
+        fullText = "";
+      }
+      // A part's reply is never the answer.
+      const answered = !refused && !failed && !empty;
 
       // M365 SAYS when it throttles: the final item's result is `Throttled` /
       // `PerUserThrottled` (#35). Checked BEFORE the content check so
@@ -1251,7 +1684,7 @@ export async function handleChatCompletion(
       // straight back into the throttle, then a 502 blaming a content filter.
       // Fail fast with a 429 instead, and count it toward the degradation backoff.
       if (copilotStream.result?.value === "Throttled") {
-        noteRequestOutcome(true, convId);
+        noteOutcome(true, convId);
         log.info(`Upstream Throttled (${copilotStream.result.errorCode ?? "no errorCode"}) — 429, no retry`);
         return { error: throttledResponse(copilotStream.result) };
       }
@@ -1263,9 +1696,7 @@ export async function handleChatCompletion(
       // in a fresh conversation. At most once per request: a prompt that's
       // really too long then fails fast below.
       if (
-        !webSearchFallbackDone &&
-        !useToolAgent &&
-        toneUsesWebSearch(tone) &&
+        chat && !webSearchFallbackDone && !useToolAgent && toneUsesWebSearch(tone) &&
         copilotStream.result?.value === "InvalidRequest" &&
         copilotStream.result.errorCode === "InputTokenLimitExceeded"
       ) {
@@ -1281,28 +1712,42 @@ export async function handleChatCompletion(
       }
 
       // M365 rejects a prompt over the model's input limit outright: no content,
-      // `result: InvalidRequest (InputTokenLimitExceeded)`. It used to fall through
-      // to the empty-reply path: three attempts with the SAME prompt, then a 502
-      // blaming a content filter. Any retry re-sends it, so fail fast and say what
-      // to cut (§39).
+      // `result: InvalidRequest (InputTokenLimitExceeded)`. GPT-6.1 Sol did on every
+      // Codex first turn, whose ~40k-character instructions Sonnet takes (§39).
+      // Any retry re-sends the same prompt, so fail fast and say what to cut.
       if (copilotStream.result?.value === "InvalidRequest") {
-        noteRequestOutcome(false, convId);
+        noteOutcome(false, convId);
+        // The agent runtime keeps a refused message in the conversation, where it
+        // would refuse the client's compacted retry too: start afresh.
+        if (!chat) {
+          session.newConversation();
+          conv.sentMessageCount = 0;
+          conv.lastReply = null;
+        }
         log.info(`Upstream InvalidRequest (${copilotStream.result.errorCode ?? "no errorCode"}), prompt ${text.length} chars — 400, no retry`);
         return { error: invalidRequestResponse(copilotStream.result, model, text.length) };
       }
 
-      // M365 counted this turn as the conversation's first: the history is gone.
-      // Re-send the WHOLE request in a fresh conversation, once per request, with
-      // a forcing turn's instruction after it. If it already streamed, the next
-      // request replays instead.
-      if (!opening && !historyResent && conversationLost(copilotStream)) {
+      // M365 has lost this conversation's history: on a turn that relies on it
+      // (a follow-up, or the last of a history sent in parts) it counts the
+      // message as the conversation's first. It does that after answering an
+      // opening turn too long to keep: it kept a 420k-character opening and
+      // dropped a 540k one, and the turn after a dropped opening had no context
+      // (§46 F125). This reply was written without context, so re-send the WHOLE
+      // request in a fresh conversation, once per request, with a forcing turn's
+      // instruction after it. A long answered opening that was lost also teaches
+      // the pool a size limit for this model: histories are then sent in parts
+      // cut under it (turnLimit), and one that opened past it is replayed.
+      // If the reply has already streamed (plain text, the count arriving after
+      // it), the next request replays instead.
+      if (needsMemory && !historyResent && conversationLost(copilotStream)) {
         historyResent = true;
-        if (conv.openingAnswered) pool.noteUnkeptOpening(requestedModel, conv.openingChars);
+        if (conv.openingAnswered) pool.noteUnkeptOpening(model, conv.openingChars);
         if (forwarded) {
           conv.replayNext = true;
-          log.info(`M365 lost this conversation's history (opened with ${conv.openingChars} chars); reply already streamed, next request replays the whole history`);
+          log.info(`M365 has lost this conversation's history (it opened with ${conv.openingChars} chars); the reply has already streamed, so the next request replays the whole history`);
         } else {
-          log.info(`M365 lost this conversation's history (opened with ${conv.openingChars} chars): re-sending the whole request in a fresh conversation`);
+          log.info(`M365 has lost this conversation's history (it opened with ${conv.openingChars} chars): re-sending the whole request in a fresh conversation`);
           session.newConversation();
           text = formatWhole(framingVariant, forcingPrompt);
           inputAttachments = attachmentUrls(body.messages);
@@ -1329,7 +1774,7 @@ export async function handleChatCompletion(
         !isAgentRouteAlive(tone) &&
         process.env.M365_FORCE_AGENT !== "1" &&
         copilotStream.result?.value === "InternalError" &&
-        !copilotStream.hasContent && fullText.length === 0
+        empty
       ) {
         agentFallbackDone = true;
         noteAgentRouteDead(tone);
@@ -1353,15 +1798,13 @@ export async function handleChatCompletion(
       // whole request to that model in a fresh conversation (issue #18). Either
       // way remember it, so the next requests don't spend M365 turns on
       // refusals until the reset.
-      const exhausted = priorityAccessExhaustionOf(copilotStream.result, fullText);
+      // A part M365 refused carries its refusal text on the part's own stream.
+      const exhausted = chat && priorityAccessExhaustionOf(copilotStream.result, refused ? copilotStream.fullText : fullText);
       if (exhausted) {
         const budget = meteredBudgetOf(model);
         if (exhausted.scope === "account") notePriorityAccessExhausted(DAILY_TURN_LIMIT_KEY, exhausted);
         else if (budget || copilotStream.result?.value === "OutOfCredits") notePriorityAccessExhausted(budget ?? model, exhausted);
-        const fallback =
-          budget && !priorityFallbackDone && exhausted.scope !== "account"
-            ? priorityAccessFallbackModel(budget)
-            : null;
+        const fallback = budget && !priorityFallbackDone && exhausted.scope !== "account" ? priorityAccessFallbackModel(budget) : null;
         if (fallback) {
           priorityFallbackDone = true;
           log.info(`Priority access exhausted (${exhausted.window}) — re-sending to ${fallback} (${PRIORITY_ACCESS_FALLBACK_ENV[budget!]}) in a fresh conversation`);
@@ -1376,32 +1819,20 @@ export async function handleChatCompletion(
           attempt--;
           continue;
         }
-        noteRequestOutcome(false, convId); // an answer, not a throttle
+        noteOutcome(false, convId); // an answer, not a throttle
         log.info(`Priority access exhausted (${exhausted.window}) — resets ${exhausted.resetsAt.toISOString()}`);
         return { error: priorityAccessResponse(exhausted, model) };
       }
 
-      // A scenario the account isn't licensed for: M365 ends the turn `Success`
-      // with nothing but a progress line, and does the same to every retry.
-      // Before #150 this went down the empty-reply path below: the prompt sent
-      // again and a "Please continue.", a 502 that blamed a content filter, and
-      // the empties counted as the thread-rate throttle (degradation backoff).
-      // Agent-less turns only: an agent's empty reply keeps the deleted-agent
-      // recovery below. Not counted toward the backoff: it isn't a throttle.
-      const routing = getTurnRouting(model);
-      if (!useToolAgent && routing.scenario !== INCLUDED_SCENARIO && progressOnlyTurn(copilotStream)) {
-        log.info(`${model} got no answer under ${routing.scenario} (${routing.transport}): a progress message and nothing else — 502, no retry (#150)`);
-        return { error: scenarioNotServedResponse(model, routing) };
-      }
-
       // M365's prompt filter can answer with a canned apology instead of a
       // Disengaged message: contentOrigin "Apology", "Sorry, it looks like I can't
-      // chat about this. Let's try a different topic." It is F22's refusal with
-      // text, and it used to reach the client as the model's answer. The final item
-      // restates that message under another origin, so read the turn's sticky
-      // `apology` flag. Retry it like a Disengage, once, in a fresh conversation; a
-      // second apology goes through as before. Tool requests only: they're
-      // buffered, so nothing has been streamed yet.
+      // chat about this. Let's try a different topic." GPT-5.6 Think Deeper did on
+      // a benign Codex edit task (§39). It is F22's refusal with text, and it
+      // reached the client as the model's answer. The final item restates that
+      // message under another origin, so read the turn's sticky `apology` flag.
+      // Retry it like a Disengage, once, in a fresh conversation; a second apology
+      // goes through as before. Tool requests only: they're buffered, so nothing
+      // has been streamed yet.
       if (
         (copilotStream.apology || copilotStream.contentOrigin === "Apology") &&
         hasTools && !disengageRetried && !process.env.M365_NO_DISENGAGE_RETRY
@@ -1416,8 +1847,8 @@ export async function handleChatCompletion(
         continue;
       }
 
-      if (copilotStream.hasContent || fullText.length > 0) {
-        noteRequestOutcome(false, convId); // clean response → degradation has lifted
+      if (answered) {
+        noteOutcome(false, convId); // clean response → degradation has lifted
         if (useToolAgent) noteAgentRouteAlive(tone); // the agent route answered on this account
         if (opening) conv.openingAnswered = true;
         conv.servedModel = model;
@@ -1475,8 +1906,8 @@ export async function handleChatCompletion(
       if (
         !internalErrorFreshRetried &&
         copilotStream.result?.value === "InternalError" &&
-        !copilotStream.hasContent && fullText.length === 0 &&
-        !isPremiumOnlyModel(model) &&
+        !answered &&
+        !(chat && isPremiumOnlyModel(model)) &&
         attempt < MAX_RETRIES
       ) {
         internalErrorFreshRetried = true;
@@ -1489,6 +1920,40 @@ export async function handleChatCompletion(
         continue;
       }
 
+      // A turn that failed again after its fresh re-send: for GPT-6.x usually a
+      // prompt over its input limit (§47 F128), which no "continue" fixes. Not a
+      // throttle, so it doesn't feed the degradation backoff.
+      if (failed && internalErrorFreshRetried) {
+        noteOutcome(false, convId);
+        log.info("Turn failed again after a fresh re-send — 502, no more retries");
+        const failure = chat
+          ? "M365 Copilot failed this turn twice (InternalError, turnState Failed). For GPT-6.x that is usually a prompt over its input limit (about 272k tokens): compact the conversation."
+          : `M365 Copilot's agent runtime (${route.backend}) failed this turn twice (${copilotStream.result?.errorCode ?? "no error code"}${copilotStream.result?.message ? `: ${copilotStream.result.message}` : ""}).`;
+        return { error: jsonResponse(502, { error: { message: failure, type: "upstream_error" } }) };
+      }
+
+      // A scenario the account isn't licensed for: M365 ends the turn `Success`
+      // with nothing but a progress line, and does the same to every retry.
+      // Before #150 this went down the empty-reply path below: the prompt sent
+      // again and a "Please continue.", a 502 that blamed a content filter, and
+      // the empties counted as the thread-rate throttle (degradation backoff).
+      // Agent-less turns only: an agent's empty reply keeps the deleted-agent
+      // recovery below. Not counted toward the backoff: it isn't a throttle.
+      const routing = chat ? getTurnRouting(model) : null;
+      if (routing && !useToolAgent && routing.scenario !== INCLUDED_SCENARIO && progressOnlyTurn(copilotStream)) {
+        log.info(`${model} got no answer under ${routing.scenario} (${routing.transport}): a progress message and nothing else — 502, no retry (#150)`);
+        return { error: scenarioNotServedResponse(model, routing) };
+      }
+
+      // A part M365 didn't acknowledge, and none of the above recovers it. It
+      // can't be continued: the conversation holds part of a turn (failedRequest).
+      if (refused) {
+        partsWentUp = true;
+        const why = `${copilotStream.result?.value ?? "no result"}${copilotStream.messageType ? `, ${copilotStream.messageType}` : ""}`;
+        log.info(`M365 didn't acknowledge ${refused.label} of a long turn (${why}) — 502`);
+        return { error: jsonResponse(502, { error: { message: `M365 Copilot didn't acknowledge ${refused.label} of this long conversation (${why}).`, type: "upstream_error" } }) };
+      }
+
       // Empty response. Only an at-limit throttle warrants treating this as rate
       // limiting; otherwise it's a different failure (content filter, an invalid
       // agent/session, a transient upstream error) where a long escalating
@@ -1497,6 +1962,14 @@ export async function handleChatCompletion(
       const t = copilotStream.throttle;
       if (t && t.current >= t.max) {
         return { error: rateLimitResponse(t) };
+      }
+      // On the agent runtime an empty reply isn't Chat's transient: its own agent
+      // worked in its cloud workspace instead of answering (Code's does, Nov 19),
+      // and each "Please continue." re-ran a minutes-long, credit-charged turn
+      // that came back empty again. Say so instead.
+      if (!chat) {
+        log.info(`Agent runtime (${route.backend}) turn had no reply text (${copilotStream.agentToolCalls ?? 0} tool calls of its own) — 502, no retry`);
+        return { error: runtimeEmptyResponse(route.backend, copilotStream.agentToolCalls ?? 0) };
       }
       if (attempt < MAX_RETRIES) {
         // A dead/deleted agent returns an instant empty reply (throttle: null).
@@ -1529,7 +2002,7 @@ export async function handleChatCompletion(
         // 4.8: BotConnection, `InternalError`, every time, with the agent and
         // without — §24, §36). Not a throttle, so it doesn't feed the degradation
         // backoff; say what it is instead of "empty response".
-        if (isPremiumOnlyModel(model) && copilotStream.result?.value === "InternalError") {
+        if (chat && isPremiumOnlyModel(model) && copilotStream.result?.value === "InternalError") {
           log.info(`${model}: InternalError on every attempt — premium-only model on a non-premium account?`);
           return { error: premiumOnlyModelResponse(model) };
         }
@@ -1537,11 +2010,11 @@ export async function handleChatCompletion(
         // this is the thread-rate throttle signature (F13). Feed the degradation-
         // backoff policy — once empties span enough distinct conversations it paces
         // subsequent turns so the account can self-heal (H-R1). Never blocks this request.
-        noteRequestOutcome(true, convId);
+        noteOutcome(true, convId);
         return { error: emptyResponseResponse(t) };
       }
     }
-    noteRequestOutcome(true, convId);
+    noteOutcome(true, convId);
     return { error: emptyResponseResponse(null) };
   }
 
@@ -1553,12 +2026,28 @@ export async function handleChatCompletion(
   type Produced =
     | { kind: "error"; resp: Response }
     | { kind: "text"; text: string }
-    | { kind: "tools"; toolCalls: ReturnType<typeof parseToolCalls>["toolCalls"] };
+    | { kind: "tools"; toolCalls: ReturnType<typeof parseToolCalls>["toolCalls"]; narration?: string | null };
 
   // `onDelta` streams text to the client live (non-tool path only — see produce's
   // caller). Tool mode ignores it: the raw text is parsed for tool-call fences and
   // can't be shown verbatim, so it stays fully buffered.
   async function produceRaw(onDelta?: (delta: string) => void): Promise<Produced> {
+  if (run) {
+    // M365 never saw the write; the next delta starts at the run's result.
+    conv.sentMessageCount = body.messages.length;
+    return { kind: "tools", toolCalls: [run] };
+  }
+  // A request that fails after a history's parts went up leaves M365 holding a
+  // history it never recorded as sent; the client's retry would put a second
+  // copy into the same conversation. Start the next request afresh instead.
+  const failedRequest = (resp: Response): Produced => {
+    if (partsWentUp) {
+      session.newConversation();
+      conv.sentMessageCount = 0;
+      conv.lastReply = null;
+    }
+    return { kind: "error", resp };
+  };
   // When tools are present, buffer full response to detect tool calls
   if (hasTools) {
     // A <tool_response> the model wrote itself is a stop sequence: everything
@@ -1573,17 +2062,38 @@ export async function handleChatCompletion(
       return cut;
     };
     const result = await runBuffered(onDelta);
-    if ("error" in result) return { kind: "error", resp: result.error };
+    if ("error" in result) return failedRequest(result.error);
     conv.sentMessageCount = body.messages.length;
     conv.sentMessageSnapshot = body.messages.map(messageSnapshot);
     let fullText = collapseExactRepeatedToolReply(
       stopAtFabricatedResult(result.fullText),
       body.tools,
     );
+    // The reply that answered the client, for what the model says beside its call
+    // (toolTurnNarration): a re-ask's answer talks to the proxy, not the user.
+    let saidIn = fullText;
 
     log.debug("Raw response (tool mode):", trunc(fullText, 1000));
     let { parsed, judged } = parseReply(fullText, body.tools);
     log.info(`Parse result: hasToolCalls=${parsed.hasToolCalls}, count=${parsed.toolCalls.length}`);
+
+    // The reply tried to call a tool, but the call couldn't be read: ask for it
+    // once more, saying what was wrong, before any give-up handling (§51 F152).
+    // Transport/filter retries (Bing overflow, Apology, Disengaged) already ran
+    // inside runBuffered above; the forcing retry below is skipped after this
+    // re-ask, while strippedTypeMember still guards any PowerShell call it
+    // returns. Off with M365_NO_FENCE_RETRY=1.
+    const unreadable = parsed.hasToolCalls || process.env.M365_NO_FENCE_RETRY ? null : unreadableToolCall(fullText, body.tools);
+    if (unreadable) {
+      log.info(`A \`\`\`${unreadable.name} call couldn't be read (${unreadable.reason}) — asking for it again`);
+      text = unreadableCallPrompt(unreadable);
+      const retry = await runBuffered(undefined, { forcing: true });
+      if ("error" in retry) return failedRequest(retry.error);
+      conv.sentMessageCount = body.messages.length;
+      fullText = stopAtFabricatedResult(retry.fullText);
+      ({ parsed, judged } = parseReply(fullText, body.tools));
+      log.info(`After asking again: hasToolCalls=${parsed.hasToolCalls}, count=${parsed.toolCalls.length}`);
+    }
 
     // Salvage stochastic turn-1 confabulation: M365's chat model sometimes claims it
     // "can't access the files / commands return no output" and asks the user to paste
@@ -1599,7 +2109,9 @@ export async function handleChatCompletion(
     const everActed = (body.messages ?? []).some(
       (m) => m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0,
     );
-    for (let attempt = 0; attempt < maxConfabRetries && !parsed.hasToolCalls; attempt++) {
+    // Not after asking again: the model was just told it could reply without the
+    // call, and a forcing retry would override the answer it gave to that.
+    for (let attempt = 0; attempt < (unreadable ? 0 : maxConfabRetries) && !parsed.hasToolCalls; attempt++) {
       const confab = looksLikeConfabulation(judged);
       const remoteArtifact = looksLikeRemoteArtifactCompletion(parsed.textContent);
       const halluc = !everActed && looksLikeHallucinatedCompletion(judged);
@@ -1607,18 +2119,16 @@ export async function handleChatCompletion(
       const retryKind = remoteArtifact ? "Remote artifact completion" : confab ? "Confabulation" : "Hallucinated completion";
       log.info(`${retryKind} detected (no tool call) — forcing retry ${attempt + 1}/${maxConfabRetries}`);
       text = recoveryPrompt(body, remoteArtifact ? "remote" : confab ? "confab" : "halluc", everActed);
-      // Without a <tools> block the model is right to refuse ("in this turn
-      // there is no <tools>"), so the nudge re-exposes the framing and schemas
-      // along with the instruction.
-      text = toolNudge(text);
       const retry = await runBuffered(undefined, { forcing: true });
-      if ("error" in retry) return { kind: "error", resp: retry.error };
-      conv.sentMessageCount = body.messages.length;
+      if ("error" in retry) return failedRequest(retry.error);
       conv.sentMessageSnapshot = body.messages.map(messageSnapshot);
+      conv.sentMessageCount = body.messages.length;
       fullText = collapseExactRepeatedToolReply(
         stopAtFabricatedResult(retry.fullText),
         body.tools,
       );
+      // The first reply gave up, so what this one says is the model's to the user.
+      saidIn = fullText;
       ({ parsed, judged } = parseReply(fullText, body.tools));
       log.info(`After forcing retry: hasToolCalls=${parsed.hasToolCalls}, count=${parsed.toolCalls.length}`);
     }
@@ -1693,7 +2203,7 @@ export async function handleChatCompletion(
     // M365's post-processing can strip a `[Type]:` out of a PowerShell command
     // that the deltas couldn't restore (a short reply arrives only as its final
     // snapshot): `$new = :Replace($old, …)` sets `$new` to nothing and the
-    // `Set-Content` after it empties the file - Codex's in-place edits lost the
+    // `Set-Content` after it empties the file — Codex's in-place edits lost the
     // file 4 times in 4 that way (§40 F111). Don't run such a command: ask once,
     // in the same conversation, for it with full type names. If it comes back
     // damaged again, fail closed.
@@ -1773,30 +2283,41 @@ export async function handleChatCompletion(
     }
 
     if (parsed.hasToolCalls && parsed.toolCalls.length > 0) {
-      // A heredoc file write past the Windows command-line cap would reach the
-      // shell cut short; run the same write through the harness's write tool.
-      const asWrite = longHeredocAsWrite(parsed.toolCalls[0], body.tools);
+      // A command past the Windows command-line cap would reach the shell cut
+      // short. A lone heredoc file write goes through the harness's write tool;
+      // anything else (other commands with it, `py - <<'EOF'`, `py -c`) is saved
+      // to a script by the write tool and run whole on the next request.
+      const heredoc = longHeredocAsWrite(parsed.toolCalls[0], body.tools);
+      const asWrite = heredoc && !heredoc.skipped ? heredoc : null;
+      const system = body.messages.filter((m) => m.role === "system").map(getMessageContent).join("\n");
+      const asScript = asWrite ? null : longCommandAsScript(parsed.toolCalls[0], body.tools, undefined, harnessWorkingDirectory(system));
       let rewriteNote: string | null = null;
       if (asWrite) {
         log.info(`Heredoc write to ${asWrite.path} is over the Windows command-line cap — sent as ${asWrite.call.function.name} instead`);
         parsed.toolCalls = [asWrite.call];
-        rewriteNote = `(Note: your heredoc to \`${asWrite.path}\` was longer than the ~8,000-character Windows command-line limit and would have been cut off, so it was written with the \`${asWrite.call.function.name}\` tool instead.${asWrite.skipped ? ` The commands after the heredoc did NOT run: \`${asWrite.skipped.slice(0, 200)}\`.` : ""})`;
+        rewriteNote = `(Note: your heredoc to \`${asWrite.path}\` was longer than the ~8,000-character Windows command-line limit and would have been cut off, so it was written with the \`${asWrite.call.function.name}\` tool instead.)`;
+      } else if (asScript) {
+        log.info(`Command of ${asScript.length} chars is over the Windows command-line cap — saving it to ${asScript.path}, run on the next request`);
+        parsed.toolCalls = [asScript.write];
+        conv.chain = { writeId: asScript.write.id, run: millisecondArgsFixed(asScript.run, body.tools) };
+        rewriteNote = `(Note: your command was ${asScript.length.toLocaleString("en-US")} characters, longer than the ~8,000 the Windows command line carries, so it would have been cut off. It was saved unchanged to \`${asScript.path}\` and run from there; this is its output:)`;
       }
       // The model's server-side history holds more than what runs; say so on
       // the turn that carries the real result (executedOnlyFirstNote).
       const notes = [rewriteNote, executedOnlyFirstNote(cutFabricated, droppedCalls, textAfterFirstToolCall(fullText, body.tools).length)].filter(Boolean);
       conv.pendingNote = notes.length ? notes.join("\n") : null;
-      // A sub-second millisecond argument is the model filling the tools block in
-      // seconds (`timeout: 30`) — nobody means 30 ms (§39).
       const fixed = parsed.toolCalls.map((c) => millisecondArgsFixed(c, body.tools));
       if (fixed.some((c, i) => c !== parsed.toolCalls[i])) log.info("A millisecond argument under 1000 read as seconds (e.g. timeout: 30)");
-      return { kind: "tools", toolCalls: fixed };
+      // What the model said it's doing goes beside the call, as Codex shows its own
+      // models' commentary; the text after the call stays stripped (above).
+      const narration = process.env.M365_NO_NARRATION ? null : toolTurnNarration(fullText, body.tools, saidIn);
+      return { kind: "tools", toolCalls: fixed, narration };
     }
-    return { kind: "text", text: fullText };
+    return { kind: "text", text: plainFileNames(fullText) };
   } else {
     // No tools — stream deltas live (onDelta) while buffering for the retry logic.
     const result = await runBuffered(onDelta);
-    if ("error" in result) return { kind: "error", resp: result.error };
+    if ("error" in result) return failedRequest(result.error);
     conv.sentMessageCount = body.messages.length;
     conv.sentMessageSnapshot = body.messages.map(messageSnapshot);
     return { kind: "text", text: result.fullText };
@@ -1831,25 +2352,70 @@ export async function handleChatCompletion(
   }
 
 
+  // The turn holds its conversation until it ends, so a request from another
+  // session that opened with the same message can't join it mid-turn (resolve).
+  // Both renders below call this synchronously after resolve(): nothing slips in.
+  //
+  // On the agent runtime a message stays in its conversation once it's posted,
+  // answered or not, so the client's retry of a failed request (the same history
+  // again) went in on top of it: Codex re-sent one 537,804-character request into
+  // one Code conversation seven times (§48 F140). Start the next request in a
+  // fresh conversation; the old one is deleted (AetherSession.discard), which
+  // also ends a run still going there. Meanwhile the pool keeps the conversation
+  // however long the request runs, and its idle time counts from the end.
+  async function produceTurn(onDelta?: (delta: string) => void): Promise<Produced> {
+    let failed = true;
+    try {
+      const p = await produce(onDelta);
+      failed = p.kind === "error";
+      if (p.kind !== "error") conv.lastReply = p.kind === "tools" ? p.toolCalls.map((c) => c.id).join(" ") : p.text.trim();
+      return p;
+    } finally {
+      conv.lastAccessedAt = Date.now();
+      if (failed && !chat && session.turnCount > 0) {
+        log.info(`Agent runtime (${route.backend}) request failed: the next one starts a fresh conversation`);
+        session.newConversation();
+        conv.sentMessageCount = 0;
+        conv.lastReply = null;
+      }
+    }
+  }
+
   // --- Render: JSON (non-stream) or an early-flushed SSE stream (stream) ---
   const includeUsage = !!body.stream_options?.include_usage;
-  const usage = () => buildUsage(lastThrottle, lastContentOrigin, lastMessageType, lastScores, lastTurnCount, lastMetering);
+  const errorsAsText = streamErrorsAsText(opts.userAgent);
+  // Estimated token counts (usage.ts): the whole request as the model reads it,
+  // and the reply.
+  let promptTokens: number | undefined;
+  const usage = (reply: string) => {
+    const tokens = reportsUsage()
+      ? {
+        prompt: (promptTokens ??= estimateTokens(formatMessages(body.messages, body.tools, body.tool_choice, undefined, framingVariant))),
+        completion: estimateTokens(reply),
+      }
+      : undefined;
+    return buildUsage(lastThrottle, lastContentOrigin, lastMessageType, lastScores, lastTurnCount, lastMetering, tokens, requestCredits);
+  };
+  // The ID the client asked for (suffixes and all), unless a fallback model answered.
+  const responseModel = () => (model === route.model ? request.model : model);
+  const callsText = (calls: { function: { name: string; arguments: string } }[]) =>
+    calls.map((c) => `${c.function.name} ${c.function.arguments}`).join("\n");
 
   if (!body.stream) {
-    const p = await produce();
+    const p = await produceTurn();
     if (p.kind === "error") return p.resp;
     const thought = reasoning ? { reasoning_content: reasoning } : {};
     if (p.kind === "tools") {
       return jsonResponse(200, {
-        id: completionId, object: "chat.completion", created, model,
-        choices: [{ index: 0, message: { role: "assistant", content: null, ...thought, tool_calls: p.toolCalls }, finish_reason: "tool_calls" }],
-        usage: usage(),
+        id: completionId, object: "chat.completion", created, model: responseModel(),
+        choices: [{ index: 0, message: { role: "assistant", content: p.narration ?? null, ...thought, tool_calls: p.toolCalls }, finish_reason: "tool_calls" }],
+        usage: usage(callsText(p.toolCalls)),
       });
     }
     return jsonResponse(200, {
-      id: completionId, object: "chat.completion", created, model,
-      choices: [{ index: 0, message: { role: "assistant", content: p.text, ...thought }, finish_reason: outputFinishReason(p.text) }],
-      usage: usage(),
+      id: completionId, object: "chat.completion", created, model: responseModel(),
+      choices: [{ index: 0, message: { role: "assistant", content: p.text, ...thought }, finish_reason: outputFinishReason(p.text, chat) }],
+      usage: usage(p.text),
     });
   }
 
@@ -1861,11 +2427,12 @@ export async function handleChatCompletion(
   // `stream:true` is genuinely incremental. Tool mode still buffers: the raw text is
   // parsed for tool-call fences and can't be shown verbatim, so its tool_calls (or a
   // prose fallback) are emitted once at the end.
+  handedToStream = true;
   return sseResponse(new ReadableStream({
     async start(controller) {
       const enc = new TextEncoder();
       const send = (obj: unknown) => controller.enqueue(enc.encode(`data: ${JSON.stringify(obj)}\n\n`));
-      const base = { id: completionId, object: "chat.completion.chunk", created, model };
+      const base = { id: completionId, object: "chat.completion.chunk", created, model: responseModel() };
       send({ ...base, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] });
       // Keepalive: a REAL empty-delta chunk, not an SSE comment. Agents that track
       // stream liveness by data chunks (e.g. Hermes: comments don't reset its
@@ -1875,8 +2442,8 @@ export async function handleChatCompletion(
       const hb = setInterval(() => {
         try { send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: null }] }); } catch {}
       }, 15000);
-      // The chain of thought goes out as it arrives (pi and opencode show it as
-      // thinking), on tool turns too.
+      // The chain of thought goes out as it arrives (pi and opencode read
+      // `reasoning_content` as thinking), on tool turns too.
       liveReasoning = (delta: string) => {
         try { send({ ...base, choices: [{ index: 0, delta: { reasoning_content: delta }, finish_reason: null }] }); } catch {}
       };
@@ -1911,6 +2478,14 @@ export async function handleChatCompletion(
       // payloads, tool fences and fabricated results buffered for final parsing.
       // A suffix holdback catches markers split across arbitrary deltas.
       let sent = "";
+      // Hold the head of the stream until it can't be a priority-access refusal
+      // (Opus quota, §15): those arrive as ordinary content, so forwarding them
+      // live would put the refusal in front of the client before the 429 that
+      // replaces it — delivering exactly the confusion the 429 prevents. The
+      // gate releases within ~45 chars, i.e. one short delta on a normal turn.
+      // A failed turn's canned apology (turnFailed) is held back the same way.
+      let head = "";
+      let gated = true;
       let pending = "";
       let blocked = false;
       let startedTool: { id: string; name: string } | undefined;
@@ -1936,7 +2511,14 @@ export async function handleChatCompletion(
             }] });
           }
         }
-        if (!delta || blocked) return;
+        if (!delta) return;
+        if (gated) {
+          head += delta;
+          if (couldBePriorityAccessPrefix(head) || couldBeFailedTurnText(head)) return; // still undecided — keep buffering
+          gated = false;
+          delta = head; // release everything held so far, in order
+        }
+        if (blocked) return;
         pending += delta;
         if (couldBePriorityAccessPrefix(pending)) return;
         // Tool-mode retries may replace a refusal or a fabricated completion.
@@ -2012,6 +2594,7 @@ export async function handleChatCompletion(
           // Marker-prefix holdback above is sufficient; do not delay every
           // ordinary token by a fixed 24-character tail.
         }
+        if (blocked && sent.length === 0) return;
         if (end <= sent.length) return;
         const content = pending.slice(sent.length, end);
         sent += content;
@@ -2019,9 +2602,11 @@ export async function handleChatCompletion(
           send({ ...base, choices: [{ index: 0, delta: { content }, finish_reason: null }] });
         } catch {}
       };
+      // A failed turn's text is dropped (runBuffered): the gate starts over for the retry.
+      liveGate = { released: () => sent.length > 0, discard: () => { if (gated) head = ""; pending = ""; gated = true; } };
 
       let p: Produced;
-      try { p = await produce(liveDelta); }
+      try { p = await produceTurn(liveDelta); }
       catch (err: any) { p = { kind: "error", resp: jsonResponse(502, { error: { message: err?.message ?? "stream error", type: "upstream_error" } }) }; }
       // Never change a tool's identity after announcing it. A rewritten call
       // or divergent final snapshot must fail rather than execute the wrong tool.
@@ -2050,9 +2635,18 @@ export async function handleChatCompletion(
             if (parsed?.code) code = parsed.code;
           } catch {}
           const retryAfter = p.resp.headers.get("Retry-After");
-          // HTTP 200 is already committed, so surface the failure as an in-stream error chunk.
-          send({ ...base, error: { message, type, ...(code ? { code } : {}), ...(retryAfter ? { retry_after: Number(retryAfter) } : {}) } });
+          if (errorsAsText) {
+            // An agent harness behind a gateway can't read an error chunk and
+            // would retry into fresh conversations: end the turn with the reason.
+            const reason = streamErrorText({ message, type, code, retryAfter: retryAfter ? Number(retryAfter) : undefined });
+            send({ ...base, choices: [{ index: 0, delta: { content: (sent ? "\n\n" : "") + reason }, finish_reason: null }] });
+            send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], ...(includeUsage ? { usage: usage(sent + reason) } : {}) });
+          } else {
+            // HTTP 200 is already committed, so surface the failure as an in-stream error chunk.
+            send({ ...base, error: { message, type, ...(code ? { code } : {}), ...(retryAfter ? { retry_after: Number(retryAfter) } : {}) } });
+          }
         } else if (p.kind === "tools") {
+          if (p.narration && !sent) send({ ...base, choices: [{ index: 0, delta: { content: p.narration }, finish_reason: null }] });
           p.toolCalls.forEach((tc, i) => {
             log.debug(`Tool call: ${tc.function.name} ${trunc(tc.function.arguments, 200)}`);
             if (i === 0 && startedTool) {
@@ -2067,7 +2661,7 @@ export async function handleChatCompletion(
               send({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: i, id: tc.id, type: "function", function: { name: tc.function.name, arguments: tc.function.arguments } }] }, finish_reason: null }] });
             }
           });
-          send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], ...(includeUsage ? { usage: usage() } : {}) });
+          send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], ...(includeUsage ? { usage: usage(callsText(p.toolCalls)) } : {}) });
         } else {
           // Emit only what wasn't already streamed live: the whole text if nothing was
           // (tool-mode prose fallback, or a fully-buffered turn), or just the tail when
@@ -2077,28 +2671,32 @@ export async function handleChatCompletion(
           const remainder = p.text.startsWith(sent) ? p.text.slice(sent.length) : "";
           if (!p.text.startsWith(sent)) log.info(`Streamed prefix diverged from final text (sent ${sent.length}, final ${p.text.length} chars) — not re-sending to avoid duplication`);
           if (remainder) send({ ...base, choices: [{ index: 0, delta: { content: remainder }, finish_reason: null }] });
-          send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: outputFinishReason(p.text) }], ...(includeUsage ? { usage: usage() } : {}) });
+          send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: outputFinishReason(p.text, chat) }], ...(includeUsage ? { usage: usage(p.text) } : {}) });
         }
       } catch {
         // client likely disconnected mid-emit — nothing more to do
       } finally {
+        conv.activeRequests--;
         try { controller.enqueue(enc.encode("data: [DONE]\n\n")); controller.close(); } catch {}
       }
     },
   }));
+  } finally {
+    if (!handedToStream) conv.activeRequests--;
+  }
 }
 
 /**
  * Build the OpenAI-style `usage` block from whatever diagnostic info M365 gave
- * us. Token counts are NOT exposed by M365's WebSocket API (we'd need to count
- * locally with a tokenizer that matches the underlying model — see the doc on
- * token-usage hypotheses). What M365 does send is a **conversation quota**:
+ * us. Token counts are NOT exposed by M365's WebSocket API, so the counters
+ * carry the proxy's estimates (`tokens`, usage.ts; zeros under
+ * M365_REPORT_USAGE=0): without them a client never sees its context fill, and
+ * Codex never compacts. What M365 does send is a **conversation quota**:
  * how many user messages out of the 600-per-conversation cap have been spent.
  *
- * That's a different axis from token-window utilisation, but it's the closest
- * thing we have to "remaining budget", so we surface it as extension fields
- * (`x_m365_*`) alongside the zeroed standard counters. Real OpenAI clients
- * ignore unknown extension fields; curious users can read them.
+ * That's a different axis from token-window utilisation, so we surface it as
+ * extension fields (`x_m365_*`) alongside the standard counters. Real OpenAI
+ * clients ignore unknown extension fields; curious users can read them.
  */
 function buildUsage(
   throttle: { current: number; max: number } | null,
@@ -2107,11 +2705,13 @@ function buildUsage(
   scores?: Record<string, number> | null,
   turnCount?: number | null,
   metering?: Record<string, number> | null,
+  tokens?: { prompt: number; completion: number },
+  credits?: number | null,
 ): Record<string, unknown> {
   const base: Record<string, unknown> = {
-    prompt_tokens: 0,
-    completion_tokens: 0,
-    total_tokens: 0,
+    prompt_tokens: tokens?.prompt ?? 0,
+    completion_tokens: tokens?.completion ?? 0,
+    total_tokens: (tokens?.prompt ?? 0) + (tokens?.completion ?? 0),
   };
   if (throttle) {
     base.x_m365_conversation_messages = throttle.current;
@@ -2132,9 +2732,12 @@ function buildUsage(
     if (typeof scores.dea_violation === "number") base.x_m365_dea_score = scores.dea_violation;
     if (typeof scores.BotOffense === "number") base.x_m365_offense_score = scores.BotOffense;
   }
-  // Priority access left after this turn (paid-scenario turns only, §24 F55,
-  // §26): one unit per turn, so a client can see the wall coming (issue #18).
-  // `x_m365_opus_*` for Opus 5.5, `x_m365_sonnet55_*` for Sonnet 5.5.
+  // Priority access left after this turn (paid-scenario turns, §24 F55, §26;
+  // GPT-6.2 Sol's keys come on a premium account's included-scenario turns too,
+  // §66): one unit per turn, so a client can see how many turns it has left
+  // before M365 refuses them (issue #18).
+  // `x_m365_opus_*` for Opus 5.5, `x_m365_sonnet55_*` for Sonnet 5.5,
+  // `x_m365_gpt61sol_*` for GPT-6.1 Sol, `x_m365_gpt62sol_*` for GPT-6.2 Sol.
   for (const [budget, { usageKey }] of Object.entries(METERED_BUDGETS)) {
     const left = meteredAllowance(metering, budget as MeteredBudget);
     if (left?.daily !== undefined) base[`x_m365_${usageKey}_daily_remaining`] = left.daily;
@@ -2142,6 +2745,8 @@ function buildUsage(
   }
   // The account's daily turn limit (§7): turns left today, after this one.
   if (typeof metering?.TotalTurnUsageDaily === "number") base.x_m365_total_turns_daily_remaining = metering.TotalTurnUsageDaily;
+  // The agent runtime (Cowork, Code) charges Copilot credits for every turn.
+  if (typeof credits === "number") base.x_m365_credits = credits;
   return base;
 }
 
@@ -2257,16 +2862,46 @@ function turnBudgetHoldResponse(hold: TurnBudgetHold): Response {
  *  the prompt is too big for this model. A 400: re-sending it can't succeed. */
 function invalidRequestResponse(result: { errorCode?: string; message?: string }, model: string, promptChars: number): Response {
   const tooLong = result.errorCode === "InputTokenLimitExceeded";
+  // The agent runtime refuses a model its catalog doesn't have now (it dropped every GPT model on Nov 19 2026).
+  const notInCatalog = result.errorCode === "ModelNotInCatalog";
   const message = tooLong
     ? `M365 Copilot refused the prompt as too long for ${model} (InputTokenLimitExceeded; ${promptChars} characters sent). ` +
-      `Shorten the system prompt or the tool definitions, or use another model.`
+      `Shorten the system prompt or the tool definitions (for Codex: model_instructions_file), or use another model.`
+    : notInCatalog
+    ? `${model} isn't in the agent runtime's model catalog now${result.message ? ` (${result.message})` : ""}. GET /v1/models lists the models it serves.`
     : `M365 Copilot rejected the request (InvalidRequest${result.errorCode ? `: ${result.errorCode}` : ""})${result.message ? `: ${result.message}` : "."}`;
   return jsonResponse(400, {
     error: {
       message,
       type: "invalid_request_error",
-      code: tooLong ? "context_length_exceeded" : "m365_invalid_request",
+      code: tooLong ? "context_length_exceeded" : notInCatalog ? "model_not_found" : "m365_invalid_request",
       ...(result.errorCode ? { param: result.errorCode } : {}),
+    },
+  });
+}
+
+/** A long turn would take more M365 turns than M365_MAX_TURN_PARTS allows. A 400
+ *  with `context_length_exceeded`, so the client compacts instead of retrying. */
+function tooManyPartsResponse(turns: number, limit: number): Response {
+  return jsonResponse(400, {
+    error: {
+      message: `This conversation would take ${turns} M365 turns to send, more than M365_MAX_TURN_PARTS (${limit}) allows. Compact it, or raise M365_MAX_TURN_PARTS.`,
+      type: "invalid_request_error",
+      code: "context_length_exceeded",
+    },
+  });
+}
+
+/** The agent runtime answered a turn with no text. */
+function runtimeEmptyResponse(backend: string, agentToolCalls: number): Response {
+  const why = agentToolCalls > 0
+    ? `its own agent made ${agentToolCalls} tool call${agentToolCalls === 1 ? "" : "s"} in its cloud workspace instead of answering`
+    : "it returned no text";
+  return jsonResponse(502, {
+    error: {
+      message: `M365 Copilot's agent runtime (${backend}) wrote no reply: ${why}. Code's agent tends to work in its own workspace; Cowork or Chat models answer in text, and a lower reasoning effort makes a turn shorter.`,
+      type: "upstream_empty_response",
+      code: "runtime_no_reply",
     },
   });
 }

@@ -1,9 +1,22 @@
-import { type ModelSessionOptions, getAvailableModels } from "@m365-copilot/core";
+import { type ModelSessionOptions, enabledBackends, formatModelId, getAvailableModels, listModelEntries, runtimeCatalog } from "@m365-copilot/core";
 import { ChatCompletionRequest } from "./schemas.js";
 import { SessionPool, handleChatCompletion } from "./handler.js";
+import { ImageGenerationRequest, handleImageGeneration } from "./images.js";
+import { checkAccess, corsHeaders, corsPolicy } from "./access.js";
+import { RequestBodyError, readRequestText } from "./request-body.js";
 
 export { SessionPool, handleChatCompletion, isOnlyNoopShellCall, periodicToolReminderDue, patchReminderDue, proxyCallOrdinal, callLoopNote } from "./handler.js";
+export { RequestBodyError, readRequestJson } from "./request-body.js";
+export { ImageGenerationRequest, handleImageGeneration, orientationForSize } from "./images.js";
 export { ChatCompletionRequest, ChatMessage, ToolCall, ToolDefinition } from "./schemas.js";
+export {
+  isAgentHarnessUserAgent,
+  streamErrorsAsText,
+  streamErrorText,
+  stripGatewayToolTips,
+  stripGatewayToolTipsFromMessages,
+} from "./harness.js";
+export { checkAccess, corsHeaders, corsPolicy, type AccessDecision, type AccessRequest, type CorsPolicy } from "./access.js";
 
 // Re-export tool utilities from core
 export {
@@ -34,38 +47,44 @@ export const HEALTH_PAYLOAD = { status: "ok" } as const;
 const CONTEXT_WINDOW_TOKENS = Number(process.env.M365_CONTEXT_WINDOW) || 1_000_000;
 const MAX_OUTPUT_TOKENS = Number(process.env.M365_MAX_OUTPUT_TOKENS) || 1_000_000;
 
-/** Build the OpenAI-compatible `GET /v1/models` payload. */
-export function buildModelsPayload() {
+/** Build the OpenAI-compatible `GET /v1/models` payload: every Chat model ID, as
+ *  before, then one ID per model on each enabled backend (M365_BACKENDS), named
+ *  `<model>(<backend>)[_<window>][_credit]` (core backends.ts). A suffixed ID
+ *  advertises the window it names, when measured. Cowork and Code list what the
+ *  agent runtime's catalog has now (kept 10 min; the built-in table when it
+ *  can't be read). */
+export async function buildModelsPayload() {
   const created = Math.floor(Date.now() / 1000);
+  const backends = enabledBackends();
+  const catalog = backends.some((b) => b !== "chat") ? await runtimeCatalog() : null;
+  const entry = (id: string, window: number, extra: Record<string, unknown> = {}) => ({
+    id,
+    object: "model",
+    created,
+    owned_by: "microsoft",
+    // Non-standard but widely-read by OpenAI-compatible harnesses. Several
+    // aliases because clients disagree on the key name. Unknown keys are
+    // ignored by strict clients.
+    context_window: window,
+    max_context_length: window,
+    max_input_tokens: window,
+    max_output_tokens: MAX_OUTPUT_TOKENS,
+    ...extra,
+  });
   return {
     object: "list",
-    data: getAvailableModels().map((id) => ({
-      id,
-      object: "model",
-      created,
-      owned_by: "microsoft",
-      // Non-standard but widely-read by OpenAI-compatible harnesses. Several
-      // aliases because clients disagree on the key name. Unknown keys are
-      // ignored by strict clients.
-      context_window: CONTEXT_WINDOW_TOKENS,
-      max_context_length: CONTEXT_WINDOW_TOKENS,
-      max_input_tokens: CONTEXT_WINDOW_TOKENS,
-      max_output_tokens: MAX_OUTPUT_TOKENS,
-    })),
+    data: [
+      ...getAvailableModels().map((id) => entry(id, CONTEXT_WINDOW_TOKENS)),
+      ...listModelEntries(backends, catalog).map((m) =>
+        entry(formatModelId(m), m.window ?? CONTEXT_WINDOW_TOKENS, {
+          x_m365_backend: m.backend,
+          x_m365_model: m.base,
+          x_m365_uses_credits: m.credits,
+          ...(m.window ? { x_m365_measured_window: m.window } : {}),
+        }),
+      ),
+    ],
   };
-}
-
-// --- Access policy (#93) ---
-//
-// The origin rules live in access.ts so the Nitro server and createApp() answer
-// the same way. Only a browser can be stopped here: a CLI client sends no Origin
-// at all, and binding to localhost is what keeps the LAN out (bin/m365-proxy.mjs).
-export { corsAllowlist, corsHeaders, isAllowedOrigin, ORIGIN_REFUSED } from "./access.js";
-import { corsHeaders, isAllowedOrigin, ORIGIN_REFUSED } from "./access.js";
-
-function withCors(origin: string | null, res: Response): Response {
-  for (const [k, v] of Object.entries(corsHeaders(origin))) res.headers.set(k, v);
-  return res;
 }
 
 function json(status: number, body: unknown): Response {
@@ -76,6 +95,23 @@ function json(status: number, body: unknown): Response {
 }
 
 /** A minimal Web fetch handler — the same shape Hono exposed via `app.fetch`. */
+/** Fetch JSON uses replacement decoding and native JSON.parse errors. */
+async function readFetchJson(req: Request): Promise<unknown> {
+  const reader = req.body?.getReader();
+  if (!reader) return JSON.parse("");
+  let text: string;
+  try {
+    text = await readRequestText({ [Symbol.asyncIterator]: () => ({ next: () => reader.read() }) }, req.headers.get("content-length"), false);
+  } catch (err) {
+    // Cancellation must not delay a refusal if the producer never settles.
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+    throw err;
+  }
+  reader.releaseLock();
+  return JSON.parse(text);
+}
+
 export interface FetchApp {
   fetch(req: Request): Promise<Response>;
 }
@@ -96,39 +132,64 @@ export function createApp(sessionOptions: ModelSessionOptions = {}): FetchApp {
     const { pathname } = new URL(req.url);
     const method = req.method.toUpperCase();
     const origin = req.headers.get("origin");
+    const cors = corsHeaders(corsPolicy(), origin);
+    const withCors = (res: Response): Response => {
+      for (const [k, v] of Object.entries(cors)) res.headers.set(k, v);
+      return res;
+    };
 
-    if (!isAllowedOrigin(origin)) {
-      return json(403, { error: { message: ORIGIN_REFUSED, type: "invalid_request_error" } });
+    const access = checkAccess({
+      method,
+      pathname,
+      origin,
+      authorization: req.headers.get("authorization"),
+      apiKey: req.headers.get("x-api-key"),
+    });
+    if (access.kind === "deny") {
+      return withCors(json(access.status, { error: { message: access.message, type: "invalid_request_error" } }));
     }
 
     if (method === "OPTIONS") {
-      return withCors(origin, new Response(null, { status: 204 }));
+      return withCors(new Response(null, { status: 204 }));
     }
 
     if (method === "GET" && pathname === "/health") {
-      return withCors(origin, json(200, HEALTH_PAYLOAD));
+      return withCors(json(200, HEALTH_PAYLOAD));
     }
 
     if (method === "GET" && pathname === "/v1/models") {
-      return withCors(origin, json(200, buildModelsPayload()));
+      return withCors(json(200, await buildModelsPayload()));
     }
 
     if (method === "POST" && pathname === "/v1/chat/completions") {
       let body: ReturnType<typeof ChatCompletionRequest.parse>;
       try {
-        body = ChatCompletionRequest.parse(await req.json());
+        body = ChatCompletionRequest.parse(await readFetchJson(req));
       } catch (err: any) {
-        return withCors(origin, 
-          json(400, { error: { message: err.message, type: "invalid_request_error" } }),
+        return withCors(
+          json(err instanceof RequestBodyError ? err.status : 400, { error: { message: err.message, type: "invalid_request_error" } }),
         );
       }
       // req.signal aborts when the client disconnects → cancels the M365 turn.
-      return withCors(origin, await handleChatCompletion(body, pool, { signal: req.signal }));
+      return withCors(await handleChatCompletion(body, pool, {
+        signal: req.signal,
+        userAgent: req.headers.get("user-agent"),
+      }));
     }
 
-    return withCors(origin, 
-      json(404, { error: { message: "Not found", type: "invalid_request_error" } }),
-    );
+    if (method === "POST" && pathname === "/v1/images/generations") {
+      let body: ImageGenerationRequest;
+      try {
+        body = ImageGenerationRequest.parse(await readFetchJson(req));
+      } catch (err: any) {
+        return withCors(
+          json(err instanceof RequestBodyError ? err.status : 400, { error: { message: err.message, type: "invalid_request_error" } }),
+        );
+      }
+      return withCors(await handleImageGeneration(body, { signal: req.signal }));
+    }
+
+    return withCors(json(404, { error: { message: "Not found", type: "invalid_request_error" } }));
   }
 
   return { fetch };
