@@ -40,6 +40,7 @@ import {
   parseToolCalls,
   buildSpecMap,
   looksLikeConfabulation,
+  looksLikeMissingToolsContext,
   looksLikeHallucinatedCompletion,
   looksLikeRemoteArtifactCompletion,
   truncateAtFabricatedToolResponse,
@@ -1285,6 +1286,7 @@ export async function handleChatCompletion(
   let text: string;
   // Images and files ride on the message that carries their text (core image-input.ts, file-upload.ts).
   let inputAttachments: string[] = [];
+  const sentAsDelta = !run && !(isFirstTurn || conv.sentMessageCount === 0);
   if (run) {
     text = "";
     log.info(`Running the saved long command: ${trunc(run.function.arguments, 200)} (no M365 turn), cid=${convId}`);
@@ -2095,6 +2097,31 @@ export async function handleChatCompletion(
       log.info(`After asking again: hasToolCalls=${parsed.hasToolCalls}, count=${parsed.toolCalls.length}`);
     }
 
+    // If M365 claims `<tools>` or `<tool_response>` is missing on a delta turn,
+    // the upstream thread lost its initial framing without triggering
+    // `conversationLost`: automatically start a fresh conversation and replay
+    // the full history with `<tools>` (equivalent to `RESTORECONTEXT`).
+    if (sentAsDelta && !parsed.hasToolCalls && !historyResent && looksLikeMissingToolsContext(judged)) {
+      historyResent = true;
+      log.info("Model reported missing <tools>/<tool_response> context — auto-restoring in a fresh conversation with full history");
+      session.newConversation();
+      conv.sentMessageCount = 0;
+      conv.lastReply = null;
+      text = formatWhole(framingVariant);
+      inputAttachments = attachmentUrls(body.messages);
+      const retry = await runBuffered(undefined, { forcing: true });
+      if ("error" in retry) return failedRequest(retry.error);
+      conv.sentMessageSnapshot = body.messages.map(messageSnapshot);
+      conv.sentMessageCount = body.messages.length;
+      fullText = collapseExactRepeatedToolReply(
+        stopAtFabricatedResult(retry.fullText),
+        body.tools,
+      );
+      saidIn = fullText;
+      ({ parsed, judged } = parseReply(fullText, body.tools));
+      log.info(`After auto-restore: hasToolCalls=${parsed.hasToolCalls}, count=${parsed.toolCalls.length}`);
+    }
+
     // Salvage stochastic turn-1 confabulation: M365's chat model sometimes claims it
     // "can't access the files / commands return no output" and asks the user to paste
     // them, WITHOUT calling a tool — even though the environment is real (the bench +
@@ -2525,6 +2552,7 @@ export async function handleChatCompletion(
         // Do not expose such a draft before the existing checks have judged it.
         if (hasTools && (
           looksLikeConfabulation(pending) ||
+          looksLikeMissingToolsContext(pending) ||
           (!streamEverActed && looksLikeHallucinatedCompletion(pending)) ||
           looksLikeRemoteArtifactCompletion(pending)
         )) {

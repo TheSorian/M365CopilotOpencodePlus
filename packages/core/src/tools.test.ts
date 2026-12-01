@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseToolCalls, millisecondArgsFixed, formatToolDefinitions, looksLikeConfabulation, looksLikeHallucinatedCompletion, looksLikeRemoteArtifactCompletion, isProseDocument } from "./tools.js";
+import { parseToolCalls, millisecondArgsFixed, formatToolDefinitions, looksLikeConfabulation, looksLikeMissingToolsContext, looksLikeHallucinatedCompletion, looksLikeRemoteArtifactCompletion, isProseDocument } from "./tools.js";
 import type { ToolDef } from "./tools.js";
 
 describe("parseToolCalls", () => {
@@ -1645,5 +1645,21 @@ printf example
 
   it("keeps a python block with # comments followed by a real call as an action", () => {
     expect(flagged(fix)).toBe(false);
+  });
+});
+
+describe("looksLikeMissingToolsContext", () => {
+  it("matches Spanish and English missing <tools>/<tool_response> refusals", () => {
+    expect(looksLikeMissingToolsContext(
+      "No puedo continuar con un paso de herramienta porque en esta conversación no existe ningún bloque `<tools>` ni un `<tool_response>` real del que partir. Para ejecutar el siguiente paso necesito que compartas el `<tool_response>` anterior o el bloque de herramientas disponible.",
+    )).toBe(true);
+    expect(looksLikeMissingToolsContext(
+      "I cannot continue with a tool step because there is no <tools> block in this conversation. Please share the previous <tool_response>.",
+    )).toBe(true);
+  });
+
+  it("does not flag normal prose answers", () => {
+    expect(looksLikeMissingToolsContext("Everything is updated and tests pass.")).toBe(false);
+    expect(looksLikeMissingToolsContext("Los cambios ya están aplicados.")).toBe(false);
   });
 });

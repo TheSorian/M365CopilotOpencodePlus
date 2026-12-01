@@ -184,6 +184,7 @@ export {
   parseToolCalls,
   millisecondArgsFixed,
   looksLikeConfabulation,
+  looksLikeMissingToolsContext,
   looksLikeHallucinatedCompletion,
   looksLikeRemoteArtifactCompletion,
   truncateAtFabricatedToolResponse,

@@ -2713,6 +2713,60 @@ describe("RESTORECONTEXT", () => {
   });
 });
 
+describe("auto-restore on missing <tools> context", () => {
+  afterEach(() => {
+    scripted.queue = [];
+    scripted.result = null;
+    resetAgentRoutes();
+  });
+
+  const bashTools = [{
+    type: "function" as const,
+    function: {
+      name: "bash",
+      description: "Run a shell command",
+      parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+    },
+  }];
+
+  it("opens a fresh conversation and replays full history when a delta turn reports missing <tools>", async () => {
+    const pool = new SessionPool();
+    const messages: any[] = [{ role: "user", content: "ORIGINAL_TASK_MARKER" }];
+
+    scripted.queue = [{ fullText: "```bash\npwd\n```" }];
+    const first = await handleChatCompletion(ChatCompletionRequest.parse({
+      model: "gpt-6.1-sol", stream: false, messages, tools: bashTools,
+    }), pool);
+    expect(first.status).toBe(200);
+    await first.json();
+
+    const rotations = scripted.newConversations;
+    messages.push(
+      { role: "assistant", content: null, tool_calls: [{
+        id: "call-1", type: "function", function: { name: "bash", arguments: '{"command":"pwd"}' },
+      }] },
+      { role: "tool", tool_call_id: "call-1", content: "/workspace" },
+    );
+
+    scripted.queue = [
+      {
+        fullText: "No puedo continuar con un paso de herramienta porque en esta conversación no existe ningún bloque `<tools>` ni un `<tool_response>` real del que partir.",
+      },
+      { fullText: "```bash\nls -la\n```" },
+    ];
+    const second = await handleChatCompletion(ChatCompletionRequest.parse({
+      model: "gpt-6.1-sol", stream: true, messages, tools: bashTools,
+    }), pool);
+    expect(second.status).toBe(200);
+    const sse = await second.text();
+    expect(scripted.newConversations).toBe(rotations + 1);
+    expect(scripted.texts.at(-1)).toContain("ORIGINAL_TASK_MARKER");
+    expect(scripted.texts.at(-1)).toContain("<tools>");
+    expect(sse).not.toContain("No puedo continuar");
+    expect(sse).toContain("ls -la");
+  });
+});
+
 describe("synthetic proxy waiting indicator", () => {
   it("adds GPT-6 workflow preferences initially without repeating them on continued tool turns", async () => {
     const tools = [{

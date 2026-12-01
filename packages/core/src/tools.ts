@@ -676,6 +676,24 @@ export function looksLikeConfabulation(text: string | null): boolean {
   return CONFABULATION_PATTERNS.some((re) => re.test(t));
 }
 
+const MISSING_TOOLS_CONTEXT_PATTERNS: RegExp[] = [
+  /(?:no\s+puedo|can.?t|cannot)\s+continu(?:ar|e)\s+(?:con\s+un\s+paso\s+de\s+herramienta|with\s+a\s+tool\s+step)/i,
+  /(?:no\s+(?:existe|hay|aparece|tengo|veo|encuentro)|falta|sin|missing|no\b[^.\n]{0,30}\b(?:available|present|found|provided|defined))\b[^.\n]{0,60}(?:<tools>|<tool_response>|bloque\s+de\s+herramientas|tools?\s+block)/i,
+  /(?:<tools>|<tool_response>|bloque\s+de\s+herramientas|tools?\s+block)[^.\n]{0,60}\b(?:no\s+(?:existe|est[aá]|aparece|fue\s+proporcionado)|missing|absent|not\s+(?:present|found|provided|available|in\s+(?:this|the)\s+conversation))/i,
+  /(?:compartas|comparte|env[ií]es|pases|pegues|proporciones|share|paste|provide|send)[^.\n]{0,60}(?:<tools>|<tool_response>|bloque\s+de\s+herramientas)/i,
+];
+
+/**
+ * True when M365 claims the `<tools>` or `<tool_response>` block is missing from
+ * the conversation, indicating the upstream thread lost its initial framing.
+ */
+export function looksLikeMissingToolsContext(text: string | null): boolean {
+  if (!text) return false;
+  const t = text.trim();
+  if (t.length < 12) return false;
+  return MISSING_TOOLS_CONTEXT_PATTERNS.some((re) => re.test(t));
+}
+
 // A tool result the MODEL wrote. The proxy is the only thing that sends
 // <tool_response> blocks, so one in the model's own output is invented.
 const SELF_WRITTEN_RESULT = /<tool_(?:response|result)\b/i;
