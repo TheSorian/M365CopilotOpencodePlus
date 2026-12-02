@@ -677,10 +677,10 @@ export function looksLikeConfabulation(text: string | null): boolean {
 }
 
 const MISSING_TOOLS_CONTEXT_PATTERNS: RegExp[] = [
-  /(?:no\s+puedo|can.?t|cannot)\s+continu(?:ar|e)\s+(?:con\s+un\s+paso\s+de\s+herramienta|with\s+a\s+tool\s+step)/i,
-  /(?:no\s+(?:existe|hay|aparece|tengo|veo|encuentro)|falta|sin|missing|no\b[^.\n]{0,30}\b(?:available|present|found|provided|defined))\b[^.\n]{0,60}(?:<tools>|<tool_response>|bloque\s+de\s+herramientas|tools?\s+block)/i,
-  /(?:<tools>|<tool_response>|bloque\s+de\s+herramientas|tools?\s+block)[^.\n]{0,60}\b(?:no\s+(?:existe|est[aá]|aparece|fue\s+proporcionado)|missing|absent|not\s+(?:present|found|provided|available|in\s+(?:this|the)\s+conversation))/i,
-  /(?:compartas|comparte|env[ií]es|pases|pegues|proporciones|share|paste|provide|send)[^.\n]{0,60}(?:<tools>|<tool_response>|bloque\s+de\s+herramientas)/i,
+  /(?:no\s+puedo|can.?t|cannot)\s+continu(?:ar|e)\s+(?:con\s+un\s+paso\s+de\s+herramienta|ejecutando\s+(?:cambios|comandos|acciones|herramientas)|with\s+a\s+tool\s+step|executing\s+(?:changes|commands|actions|tools))/i,
+  /(?:no\s+(?:existe|hay|aparece|tengo|veo|encuentro)|falta|sin|missing|no\b[^.\n]{0,30}\b(?:available|present|found|provided|defined))\b[^.\n]{0,60}(?:<tools\b>?|<tool_response\b>?|bloque\s+de\s+herramientas|tools?\s+block)/i,
+  /(?:<tools\b>?|<tool_response\b>?|bloque\s+de\s+herramientas|tools?\s+block)[^.\n]{0,60}\b(?:no\s+(?:existe|est[aá]|aparece|fue\s+proporcionado)|missing|absent|not\s+(?:present|found|provided|available|in\s+(?:this|the)\s+conversation))/i,
+  /(?:compartas|comparte|env[ií]es|pases|pegues|proporciones|share|paste|provide|send)[^.\n]{0,60}(?:<tools\b>?|<tool_response\b>?|bloque\s+de\s+herramientas)/i,
 ];
 
 /**

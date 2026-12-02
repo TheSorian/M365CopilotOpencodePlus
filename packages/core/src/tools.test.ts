@@ -1654,6 +1654,12 @@ describe("looksLikeMissingToolsContext", () => {
       "No puedo continuar con un paso de herramienta porque en esta conversación no existe ningún bloque `<tools>` ni un `<tool_response>` real del que partir. Para ejecutar el siguiente paso necesito que compartas el `<tool_response>` anterior o el bloque de herramientas disponible.",
     )).toBe(true);
     expect(looksLikeMissingToolsContext(
+      "No puedo continuar ejecutando cambios porque en este turno ya no hay un bloque `<tools`",
+    )).toBe(true);
+    expect(looksLikeMissingToolsContext(
+      "No puedo continuar ejecutando cambios porque en este turno ya no hay un bloque `<tools>`",
+    )).toBe(true);
+    expect(looksLikeMissingToolsContext(
       "I cannot continue with a tool step because there is no <tools> block in this conversation. Please share the previous <tool_response>.",
     )).toBe(true);
   });
