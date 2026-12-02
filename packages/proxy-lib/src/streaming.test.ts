@@ -2762,6 +2762,7 @@ describe("auto-restore on missing <tools> context", () => {
     expect(scripted.newConversations).toBe(rotations + 1);
     expect(scripted.texts.at(-1)).toContain("ORIGINAL_TASK_MARKER");
     expect(scripted.texts.at(-1)).toContain("<tools>");
+    expect(scripted.texts.at(-1)).toContain("Continue the task from there with ONE tool block");
     expect(sse).not.toContain("No puedo continuar");
     expect(sse).toContain("ls -la");
   });

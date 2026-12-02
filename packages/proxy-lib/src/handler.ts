@@ -2097,17 +2097,25 @@ export async function handleChatCompletion(
       log.info(`After asking again: hasToolCalls=${parsed.hasToolCalls}, count=${parsed.toolCalls.length}`);
     }
 
+    // The model never actually acted if no assistant turn in the history carried a
+    // tool call. Used to gate the hallucinated-completion retry (a model that did
+    // real work called at least one tool), keeping false positives near zero.
+    const everActed = (body.messages ?? []).some(
+      (m) => m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0,
+    );
+
     // If M365 claims `<tools>` or `<tool_response>` is missing on a delta turn,
     // the upstream thread lost its initial framing without triggering
     // `conversationLost`: automatically start a fresh conversation and replay
-    // the full history with `<tools>` (equivalent to `RESTORECONTEXT`).
+    // the full history with `<tools>` (equivalent to `RESTORECONTEXT`) plus a
+    // continuation nudge so the model resumes acting instead of summarizing.
     if (sentAsDelta && !parsed.hasToolCalls && !historyResent && looksLikeMissingToolsContext(judged)) {
       historyResent = true;
       log.info("Model reported missing <tools>/<tool_response> context — auto-restoring in a fresh conversation with full history");
       session.newConversation();
       conv.sentMessageCount = 0;
       conv.lastReply = null;
-      text = formatWhole(framingVariant);
+      text = formatWhole(framingVariant, everActed ? MIDTASK_FORCE_PROMPT : CONFAB_FORCE_PROMPT);
       inputAttachments = attachmentUrls(body.messages);
       const retry = await runBuffered(undefined, { forcing: true });
       if ("error" in retry) return failedRequest(retry.error);
@@ -2130,12 +2138,6 @@ export async function handleChatCompletion(
     const maxConfabRetries = process.env.M365_NO_CONFAB_RETRY
       ? 0
       : Number(process.env.M365_CONFAB_RETRIES ?? 1);
-    // The model never actually acted if no assistant turn in the history carried a
-    // tool call. Used to gate the hallucinated-completion retry (a model that did
-    // real work called at least one tool), keeping false positives near zero.
-    const everActed = (body.messages ?? []).some(
-      (m) => m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0,
-    );
     // Not after asking again: the model was just told it could reply without the
     // call, and a forcing retry would override the answer it gave to that.
     for (let attempt = 0; attempt < (unreadable ? 0 : maxConfabRetries) && !parsed.hasToolCalls; attempt++) {
