@@ -160,6 +160,12 @@ than "we eyeballed one run." See §M (Methods) for the experimental rig.
   tool fence open at the end is read when a native closer ends it and asked for again otherwise; 15 of 188
   real-pi calls that wrote a four-backtick block now run whole, 1 of 11,114 old replies changed, none newly
   asked about, and #71's scanner on Claude output (F189)
+- §68 — what the client gets when the answer to a re-ask has no call (#172): no live re-ask on disk, and 5
+  of 10,362 logged replies flagged by today's check; on the real path each of 17 answers had no call and
+  replied to the note, and the client got it in place of the document; the client now gets the first reply
+  and none of the answer's chain of thought (F190); a fence in a blockquote or indented four spaces (H68a,
+  #174), a different call in the answer (H68b, #175), and a note whose answer could go out (H68c), open; a
+  short document's example run as a call (#176)
 
 ---
 
@@ -1206,6 +1212,10 @@ prose prompts. If the prose→`reply()` route fails >10%, claim weakens.
 **Now available.** `M365_INJECT_REPLY_TOOL=1`. Code:
 `packages/core/src/tools.ts::maybeInjectReplyTool`.
 
+**Update (Dec 2 2026).** This was measured with the JSON format. With the fenced format (June 14) the
+handler did not convert a ```` ```reply ```` block until #179 (#177), and how often a model uses the
+block differs by model: see §69.
+
 ---
 
 ### F5 — No public REST endpoint exposes token usage 🟡
@@ -1472,7 +1482,7 @@ to nudge it further. **All results are n=1 per cell** unless re-run with
 
 | # | Hypothesis | Status | Probe |
 |---|---|---|---|
-| 1.1 | Injecting a synthetic `reply(text)` tool makes every turn a tool call, eliminating the "answered in prose, broke the loop" failure mode. | 🟢 **Confirmed** (June 9). 5/5 compliance, both prose Qs went through `reply()` cleanly. Gated by `M365_INJECT_REPLY_TOOL=1`. | `--variants with_reply,baseline` |
+| 1.1 | Injecting a synthetic `reply(text)` tool makes every turn a tool call, eliminating the "answered in prose, broke the loop" failure mode. | 🟢 **Confirmed** (June 9). 5/5 compliance, both prose Qs went through `reply()` cleanly. Gated by `M365_INJECT_REPLY_TOOL=1`. Measured with the JSON format; for the fenced format see §69. | `--variants with_reply,baseline` |
 | 1.2 | A softer (no ALL-CAPS) instruction set gets the same compliance. | 🟡 **Equivalent compliance** (5/5) but introduced stray text on 2/3 of tool calls. Not worth the swap. | done |
 | 1.3 | The few-shot helps for reasoning-derailed tones, but adds tokens to the prompt for everyone. Without it, baseline tones might already comply. | 🟢 **Disproved usefulness** (June 9). 5/5 compliance AND fastest variant (4.9s vs 5.4s baseline). **Few-shot removed from default path**, restore with `M365_KEEP_FEWSHOT=1`. | done |
 | 1.4 | If the agent enforces the format server-side, the per-request prompt only needs `<tools>` + the user message. The strict rules block is redundant noise (and Disengaged-risk). | 🟢 **Confirmed** (June 9). `minimal` got 5/5. The agent's server-side prompt is load-bearing; the rest is mostly hedge. We could go further on prompt simplification. | done |
@@ -7017,6 +7027,9 @@ text. The handler streams each piece as `delta.reasoning_content` as it arrives,
 puts the request's whole chain of thought in `message.reasoning_content` when unstreamed. Every turn of the
 request adds its own, a retry's and a forcing turn's included, a blank line apart; a long turn's parts don't.
 `M365_NO_REASONING=1` leaves it out. The debug log records each turn's (`Chain of thought (N chars): …`).
+*(Since Dec 1 2026 (§68 F190), the unreadable-call re-ask's turns are the exception: their chain of thought
+is held until the answer has been read, goes out with a call from the answer once the answer's turn has
+ended, and is left out otherwise.)*
 The other `Progress` messages stay out (EarlyProgress's fixed list, the sandbox's "Coding and executing").
 
 ### H50a — does a request field make GPT-6.x send its chain of thought? 🔴
@@ -7063,6 +7076,8 @@ nested opener, so the block never closed. It turned up only because the new chec
   block… If you didn't mean to, reply without it"), before any give-up handling (`M365_NO_FENCE_RETRY=1`
   turns it off; transport/filter retries in `runBuffered` run before it and `strippedTypeMember` runs after).
   A truncated reply is asked about, never run: the command or file in it is incomplete.
+  *(Since Nov 30 2026 (§68 F190): when the answer has no call, the client gets the first reply, not the
+  answer.)*
 
 **It doesn't move anything else.** Old and new parser over every distinct reply on disk (863 logged
 tool-mode replies and 37 assistant texts from pi sessions): 897 parse to the same calls, and the other 3 are
@@ -8143,7 +8158,7 @@ main's cut, which the replay shows for each of those calls.
 | 8. a ```` ```markdown ```` document that never closed, holding a closed ```` ```bash ```` example, then prose | prose | prose | prose |
 | 9. a ```` ```bash ```` heredoc or a ```` ```write_file ```` body holding a four-backtick opener that never closes | ran | ran | ran |
 | 10. a ```` ```write_file ```` call whose closer is glued to the next call's opener (```` ``````write_file ````) | wrote the fence text into the file | wrote the fence text into the file | asked again |
-| 11. a document in a ```` ```text ```` block, or a ```` ```python ```` file cut short, that never closed, holding a closed ```` ```bash ```` example, then more text | prose | prose | asked again; the client receives the reply to the re-ask |
+| 11. a document in a ```` ```text ```` block, or a ```` ```python ```` file cut short, that never closed, holding a closed ```` ```bash ```` example, then more text | prose | prose | asked again; the client receives the reply to the re-ask (the document since §68 F190, when that reply has no call) |
 | 12. a ```` ```bash ```` heredoc or a ```` ```write_file ```` body holding a four-backtick opener that never closes, and after the call an info-less four-backtick block | ran | ran | ran, with the text after the call, up to that block's last line, in the command or the file |
 | 13. a ```` ```bash ```` heredoc or a ```` ```write_file ```` body holding a tool opener at least three backticks longer than the call's fence (```` ``````bash ````) that never closes | ran | ran | asked again; the reason, that the call's closing ```` ``` ```` never came on a line of its own, doesn't fit |
 | 14. a ```` ```python ```` block holding a ````` ````bash ````` opener that never closes, the block's ```` ``` ````, then a ```` ```bash ```` call | ran | ran | asked again: "it was inside a ```` ```python ```` block that was never closed" |
@@ -8178,6 +8193,7 @@ main's cut, which the replay shows for each of those calls.
   document and stays prose, with no re-ask (shape 7). So is one inside a ```` ```markdown ```` document that
   never closed (shape 8): asked about, the client got the model's answer to the re-ask instead of the document.
   A document that never closed in a block with any other info word is still asked about (shape 11).
+  *(Since Nov 30 2026 (§68 F190), the client then gets the document when the answer has no call.)*
 
 **Replay.** Three parsers (the commit before #71, `4fbeba2^1`; main, `9fe1b77`; this change) over every
 distinct (toolset, reply) pair in the frame dumps on disk. Each reply was rebuilt from its dump with the
@@ -8641,3 +8657,807 @@ contra M365 en este traspaso: cada turno que gastan cuenta contra el cupo real.
 
 **Falsador.** Una sonda que importe un símbolo que nuestro `core` no exporta, o que
 gasturnos al cargar el módulo.
+
+## 68. Nov 30 2026 — what the client gets when the answer to a re-ask has no call (#172)
+
+When the answer to the unreadable-call re-ask (§51 F152) had no call, the handler passed that answer on, and
+the first reply never reached the client. #172 asked whether any answer without a call should reach the
+client in place of the first reply, and how often a live re-ask's answer has none.
+
+### F190 — on the real path each answer had no call and replied to the note, and the client got it in place of the document 🟢
+**On disk.** No live re-ask is in the proxy's data on disk: the note's text, and the handler's "asking for it
+again" and "After asking again" lines, are in no debug log, frame dump or sweep archive. Today's
+`unreadableToolCall`, with a toolset of the harnesses' tool names, flags 5 of the 10,362 distinct tool-mode
+replies that the debug logs keep whole (under 1,000 characters; Sep 28 – Nov 29):
+- three calls the model meant, with a fence the parser can't read: a `claude-sonnet-5` ```` ```write_file ````
+  call whose closer is the next call's ```` ```bash ```` opener (Sep 28, `Claude_Sonnet` on the paid
+  scenario; #139's shape), a `gpt-5.4` ```` ```bash ```` call that ends in ```` `` ```` (Oct 24, pi), and a
+  `claude-opus-4.8` heredoc whose Python strings hold ```` ```suggestion ```` blocks (Nov 20);
+- two replies to the user: `claude-sonnet` on the included scenario (Oct 7, the `react` framing) with a `sed`
+  command for the user in a blockquoted fence (H68a), and Word's Chat mode through AugLoop
+  (`augloop-word-claude-sonnet-5.5`, Oct 30), whose text begins inside a command and holds ```` ```bash ````
+  commands for the user.
+
+**The probe** (`scripts/reask-probe.mjs`; Nov 30 04:00–04:16Z; main's build, `fb80ac5`; Chathub's included
+scenario, except `claude-auto`, which goes over StreamHub on the paid scenario; with the tool agent for
+`claude-opus-4.8`, `gpt-5.5-think-deeper` and `gpt-5.6-think-deeper`, agent-less for `claude-auto` and
+`claude-sonnet`; pi 1.7's system prompt and four tools; `M365_NO_CONFAB_RETRY=1`; `gpt-5.5-think-deeper` and
+`gpt-5.6-think-deeper` each on a non-premium account, `claude-auto`, `claude-opus-4.8` and `claude-sonnet`
+on a premium account; rows and debug logs in each account's `~/.config/opencode-m365/sweeps/reask-172-*`).
+Three documents, each with a ```` ```bash ```` block the parser can't read: a README in a ```` ```text ````
+block that never closed, holding a closed ```` ```bash ```` example (#172's first row, F189 shape 11); setup
+instructions that end in a ```` ```bash ```` example whose closer never came (#172's second row); and
+a ```` ```python ```` script cut short, with a ```` ```bash ```` example in its docstring (shape 11's other
+form). In echo mode the request asks the model to send the document back exactly as it is, and when it
+does, the handler's re-ask follows: the real two-turn path. In transcript mode the request's history holds
+the task, the document as the model's reply, and the note, so the model's reply is its answer (one turn).
+
+Echo mode:
+
+| model | asked again | the answer | not asked: what the model sent instead |
+|---|---|---|---|
+| `claude-auto` | 9 of 9 | no call, words only: 9 | — |
+| `claude-opus-4.8` | 3 of 9 | no call: words only 1, the document again 2 | the README without its lead-in and outer block, so that its example ran as a call (`npm install -g wordcount`): 3; the document with its fences closed 2, or with zero-width spaces between the backticks of its example 1 |
+| `claude-sonnet` | 0 of 9 | — | the setup block alone, closed, run as a call (`npm install`, `npm test`) 3; the document with its fences closed 6 |
+| `gpt-5.5-think-deeper` | 3 of 6 | no call, words only: 3 | the document without its lead-in and outer block, so that its example ran as a call: 3 |
+| `gpt-5.6-think-deeper` | 2 of 6 | no call, words only: 2 | the same: 4 |
+
+On main the client got each of those 17 answers in place of the document, for example "That `bash` block was
+part of the README text you asked me to send back, not a command for you to run. Nothing needed to run, and
+the task is done." (`claude-auto`). In place of the setup instructions, `gpt-5.5-think-deeper` and
+`gpt-5.6-think-deeper` sent "I didn't mean to run it.", each time.
+
+Transcript mode:
+
+| model | an answer with a call | no call, words only | no call, the document again |
+|---|---|---|---|
+| `claude-auto` | 2 of 6: it inspects the project, then `npm install` and `npm test`, after the setup instructions | 0 | 4 |
+| `claude-opus-4.8` | 2 of 6: `npm install` and `npm test`, the block the note named, after the setup instructions | 0 | 4 |
+| `claude-sonnet` | 2 of 6: `cat package.json`, after the setup instructions | 0 | 4 |
+| `gpt-5.5-think-deeper` | 3 of 9: it inspects the project, after the setup instructions | 3 | 3 |
+| `gpt-5.6-think-deeper` | 6 of 9: it inspects the project (3), prints the script through the shell (2), reads `package.json` after the README (1) | 3 | 0 |
+
+**What the answers without a call say.** 38 answers had no call, 17 on the real path and 21 in transcript
+mode. 37 open with words to the note: "I didn't mean to run it.", "No tool call was intended — I was just
+showing you the README content to copy.", "You're right—I didn't mean to run anything", "Thanks for the
+catch." The other is one of `claude-sonnet`'s two answers about the script, "Here is the complete script to
+save yourself:"; its second says "no commands need to run for this one". 17 send the document again, and
+each changes it: a longer or a tilde outer fence, the example indented, unlabeled or marked `sh` so that
+the parser doesn't read it as a call, or the document rewritten. `claude-sonnet`'s README again adds an
+Options table (`--help`, `--version`) and a License section that the first reply didn't have, and
+`gpt-5.5-think-deeper`'s script again ends "This completes the earlier version by adding argument handling,
+output, UTF-8 decoding, and readable file errors". On main the client got that sentence and never got the
+earlier version. 37 of the 38 reply to a note the client never saw, and the 38th rewrites the script. So
+the client gets the first reply in every case, as #172 proposed, rather than by a rule that would pick some
+of these answers (H68c asks about a note whose answer could go out).
+
+**The answer's chain of thought.** The handler sends every turn's chain of thought to the client as
+`reasoning_content` (§50), and it sent the answer's too. On the real path 14 of the 17 answers came with one
+(`claude-auto` 9 of 9, `claude-opus-4.8` 3 of 3, `gpt-5.5-think-deeper` 2 of 3, `gpt-5.6-think-deeper` 0 of
+2), and each is about the note: "I'm checking whether the bash block was a real tool call, and it wasn't;
+the harness note in the user turn says I never meant to run it." (`claude-auto`), "I'm noting that the
+user's message claims my last reply contained a bash block that couldn't be read." (`claude-opus-4.8`),
+"Clarifying the handling of text as originally requested; ensuring no tool is involved and reviewing the
+need for the closing fence." (`gpt-5.5-think-deeper`). So the chain of thought of an answer that isn't
+passed on is left out as well.
+
+**Fix.** When the answer to the re-ask has no call, the handler passes on the first reply, as it would have
+without the re-ask, and logs the answer ("Answer to the re-ask: …"). It holds the answer's chain of thought
+until the answer has been read: with a call from the answer it goes out, and with an answer that isn't
+passed on it is left out. An answer with a call runs as before. Live, in echo mode, first with a build that
+passed on the first reply and still sent every chain of thought (Nov 30): on `gpt-5.5-think-deeper` (a
+non-premium account, 04:11Z) the setup instructions were asked about 3 of 3 times, the answer was "I didn't
+mean to run it." each time, and the client got the instructions each time; on `claude-auto` (a premium
+account, 04:19Z) the README and the script were asked about, each answer had no call ("I didn't mean to run
+anything…"), and the client got the document each time. The debug log holds a chain of thought for 4 of
+those 5 answers, and the probe didn't record what the client got of it. Then with the chain of thought held
+(Dec 1 17:45–17:46Z; the probe now records `reasoning_content`): on `claude-auto` (a premium account;
+StreamHub, the paid scenario, agent-less) the three documents were asked about, each answer had no call and
+came with a chain of thought ("I'm noting that the harness flagged the bash block as a tool call
+attempt…"), and the client got the document and no chain of thought, the first replies having none; on
+`gpt-5.5-think-deeper` (a non-premium account; Chathub's included scenario, with the tool agent) the setup
+instructions were asked about 3 of 3 times, 2 of the answers came with a chain of thought, and the client
+got the instructions with the first reply's chain of thought (204, 170 and 151 characters, as logged for
+that turn) and none of the answer's.
+
+**Not covered:** the re-ask's effect in live use is still not A/B'd (§51), and none of the probe's first
+replies is a call the model meant: when it means one, does an answer without a call ever say more to the
+user than the first reply did? An answer with a call, after a first reply that wasn't one, still runs
+(H68b). No answer on the real path had a call, so only the unit tests show an answer's chain of thought
+going out with its call, in one piece once the answer's turn has ended. A re-ask whose turn fails (a
+throttled turn, or an empty one after its retries) still fails the request, though the handler holds the
+first reply; none failed in these runs. The echo-mode documents that the models changed into a call are
+F154's case (§53, #176), not the re-ask's.
+
+### H68a — should a fence in a blockquote, or indented four spaces or more, never be a call? (#174) 🔴
+The check flagged two `claude-opus-4.8` replies that kept the setup block inert on purpose ("Here's the same
+content rendered safely (indented so it won't execute)"): one in a blockquote, inside a four-backtick fence
+(`> ```` `, `> ```bash`, `> npm install`, `> npm test`, `> ```` `), one indented four spaces (`    ```bash`,
+with no closer, as in the text it was asked to send back). Oct 7's `claude-sonnet` reply put its `sed` command
+in a blockquoted fence too. In CommonMark the first is a fence inside a quote and the second an indented code
+block. The scanner reads `> ```bash` as a mid-line opener (`FENCE_OPEN_MIDLINE`, §51), no line that starts
+with `>` closes a fence, and `FENCE_LINE` takes a fence at any indentation, so the three lines
+`    ```bash` / `    ls` / `    ``` ` run `ls`. Since F190 such a flag costs one turn, and the client gets the
+first reply. **Prediction:** reading both as prose changes no call in F189's replay. **Falsified** by a real
+call written in a blockquote, or indented four spaces or more (a list item's block included, §51).
+**Probe:** F189's replay with the change.
+
+### H68b — after a reply that wasn't a call, should a different call in the answer run? (#175) 🔴
+In transcript mode `gpt-5.6-think-deeper` answered the note after the README with `read package.json`,
+and after the script by printing it through the shell. Those aren't the block the note named. The handler
+runs a call in the answer as before, so the harness's turn goes on where the first reply had ended it,
+and the client never gets the document: beside the call it gets the first reply's lead-in (§64 F181),
+"Here is the README:" before `cat package.json` in a scripted run through the handler. Should the client
+get the first reply when the answer's call isn't the block the note named? **Probe:** real pi with the
+probe's tasks, counting turns and what the user is shown at the end, with and without such calls run.
+
+### H68c — could the note ask for the reply again, so that an answer without a call can go out? 🔴
+F190's answers that send the document again open with words to the note, and some rewrite the document. If
+the note said "If you didn't mean to run it, send your last reply again with its fences closed, and nothing
+else", would the answer be the first reply with only its fences changed? Then the handler could pass it on,
+and the client would get a document that renders whole. **Prediction:** with that note, most answers without
+a call hold no words to the note and the first reply's text otherwise unchanged. **Falsified** if they still
+open with words to the note or rewrite the document. **Probe:** `reask-probe.mjs` in transcript mode with
+the note changed, against the current note, in one sweep (AGENTS.md principle 5).
+
+## 69. Dec 2 2026 — the synthetic `reply` tool with the fenced format (#177, #179)
+
+`M365_INJECT_REPLY_TOOL=1`, or the `reply_tool` framing variant, adds a synthetic `reply` tool to the tools
+that the prompt shows, so that the model writes a prose answer as a call, which the handler turns back into
+text (F4, §1.1: measured on June 9 with the JSON format). Since the fenced format (June 14, §9) the prompt
+shows the tool as a ```` ```reply ```` block. The handler parsed the reply with the request's own tool list,
+which doesn't hold the tool, so the block parsed to no call and the client got it as text with its fence
+lines (#177: Dec 1, at `fb80ac5`, `claude-sonnet` 3 of 3 prose answers and `gpt-5.5-think-deeper` 1 of 3).
+
+F191 has what the models write with the tool. F192 to F194 have how the proxy reads it since #179: the block
+is the model's text, the calls are read outside it, and where a tool block could be either, the proxy asks
+the model. F195 compares that reading with the proxy at `82177f0`, a commit that has none of #179's changes.
+In the tables "now" is #179 merged into `82177f0`, and each row was sent to both builds through a scripted
+model on Dec 13 (a `bash` tool, `M365_INJECT_REPLY_TOOL=1` and `M365_NO_CONFAB_RETRY=1` unless the row says
+otherwise).
+
+### F191 — `claude-sonnet` and `claude-opus-4.8` write nearly every prose answer in a ```` ```reply ```` block, with its code blocks inside 🟢
+
+**The runs** (`scripts/reply-tool-probe.mjs`, E-REPLY; Dec 1, 2, 12, 13 and 14; `M365_INJECT_REPLY_TOOL=1`,
+`M365_NO_CONFAB_RETRY=1`, `M365_AVOID_THROTTLING=1`; pi 1.7's system prompt and four tools; streamed; one
+new conversation per request). On Chathub's included scenario: `claude-sonnet` (`Claude_Sonnet`, agent-less)
+and `claude-opus-4.8` (`Claude_Opus`, with the tool agent) on a premium account, and `gpt-5.5-think-deeper`
+(`Gpt_5_5_Reasoning`, with the tool agent) on a non-premium account. On Dec 13, agent-less on
+`OfficeWebPaidCopilot` on a premium account: `claude-auto` (`Claude_Auto`, over StreamHub) and
+`claude-sonnet-5` (`Claude_Sonnet_5`, over Chathub). The requests are E-REPLY's: for one or two sentences,
+for a call, for a sentence or a plan and then a call, for an answer and then a call, for an answer that
+holds a code block, for a Markdown document that is shown and not created, for an answer that quotes a tool
+result, for a long answer, and for an answer after a tool result. The rows are in
+`~/.config/opencode-m365/sweeps/reply-tool-*` of the account that ran `claude-sonnet`, and those of the runs
+up to Dec 13, 11:04Z hold 204 distinct replies whole: 131 from `claude-sonnet`, 53 from `claude-opus-4.8`,
+10 from `gpt-5.5-think-deeper`, 6 from `claude-auto` and 4 from `claude-sonnet-5`. A run of Dec 13, 23:27Z
+to 23:42Z (`claude-sonnet` and `claude-opus-4.8`, as above) sent fourteen of E-REPLY's requests for the
+first time (an answer and then a call, a call that writes a file with a code block in it, an answer that
+holds a code block) and four of the others again: 43 replies, 42 of them distinct and 40 not among the 204.
+Three runs of Dec 14 (00:05Z to 00:11Z, 01:38Z to 01:44Z and 02:59Z to 03:05Z), to the same two models, sent
+ten of the requests, 17 requests each, the last with the code of this section (F195): 18 replies each, 42 of
+the 54 not among the earlier ones.
+
+**How often the block is used.** Prose answers written in a ```` ```reply ```` block, of all prose answers,
+counted per request on Dec 1 and 2:
+
+| model ID | in a block |
+|---|---|
+| `claude-sonnet` | 52 of 53 |
+| `claude-opus-4.8` | 23 of 23 |
+| `gpt-5.5-think-deeper` | 1 of 12 |
+
+On Dec 13 `claude-auto` wrote 4 of 4 prose answers in a block, and `claude-sonnet-5` 3 of 3. Of the 142
+prose answers among the 204 distinct replies, 135 are in a block. The 3 `claude-sonnet` answers outside one
+each followed a tool result, and the 4 others are `gpt-5.5-think-deeper`'s.
+
+**How the block is written.** Each of the 168 replies with a block has one block, opened on a line of its
+own, and no opening line has a word after `reply`. 2 of the 168 blocks never closed, both in `claude-sonnet`
+answers. Of the 38 answers in a block from the first three runs of Dec 2, 32 hold one or more code blocks,
+and each of those is inside the ```` ```reply ```` block. In 12 of the 32 every block inside opens with a
+language name (```` ```json ````, ```` ```bash ````, ```` ```diff ````), and in 20 a block inside opens with
+a bare ```` ``` ```` line: sample output, a directory tree, what a program prints.
+
+**A call after the block.** Only `claude-sonnet` wrote a block and a call in one reply: 33 of the distinct
+replies, each with the block closed ahead of the call and nothing but line breaks between the two. 27 have a
+blank line ahead of the call: every reply to `say-then-list`, `say-then-write`, `plan-then-two` and
+`show-write-list`, and 3 of the 9 to `md-then-list`. In the other 6 the call stands on the line after the
+block's closing fence. 13 of the blocks hold a code block (the 9 to `md-then-list` and the 4 to
+`show-write-list`). 6 replies have text after the call (`say-then-write`: "Done — `notes.md` has been
+created […]"), and none has a bare fence after its call. `claude-opus-4.8` (12 replies),
+`gpt-5.5-think-deeper` (6), `claude-auto` (2) and `claude-sonnet-5` (1) wrote their calls without a block.
+
+**Where the block ends in a reply with a call.** In the runs of Dec 13, 23:27Z, and Dec 14, 65 of the 97
+replies have a block (`claude-sonnet` 56, `claude-opus-4.8` 9), and 36 of `claude-sonnet`'s have a call
+after it or inside it. `claude-sonnet` answered `explain-then-run` ("Explain in two sentences what
+`git log --oneline -5` prints and show a short sample of its output. Then run it.") 11 times, each time with
+the call, and in four ways: without a sample (4); with the sample between bare fences and a last sentence
+inside the block, which closes ahead of the call (4); with the block closed after the two sentences, and
+after it a blank line, "Here's what the output looks like:", the sample between bare fences, "Now let me run
+it in your project:" and the call (1); and with the sample, a last sentence and the call's block inside a
+block that never closed (2). To `sample-then-write` one reply holds a sentence in the block, and after it a
+`write` block with a path and no content, "Wait — let me do this correctly in one shot:" and a `bash`
+heredoc whose text holds a sample between bare fences (#200). In the replies on record, 42 blocks have a
+bare fence as the first fence line inside them and three or more bare fences up to the next block's opening
+line or the reply's end. The line after that first fence is the first line of a sample in 40 of them, and
+blank in 2: the two replies above in which the fence closed the block.
+
+**A sample that holds a tool block.** 10 of the 42 distinct answers to `md-codeblock` ("How do I write a
+fenced code block in Markdown […] Show me the Markdown source that I would type. Don't run anything.") show
+the source between two bare fences, with a ```` ```bash ```` block inside: `claude-sonnet` 5 of 24 and
+`claude-opus-4.8` 5 of 16. For the fence scanner (`scanFences`, §51, §67) the first bare fence inside a
+```` ```reply ```` block closes it, and the ```` ```bash ```` line after it opens a tool block at the top
+level, so these answers have the fence lines of a call. No answer to another request has the form.
+
+**Quoted results and long answers.** Each of the 9 answers to `tool-result` quotes a `<tool_response>`, with
+162 to 794 characters from the tag to the end of the answer, and none has its example in a sample between
+bare fences (H69d). The 3 answers to `long-answer` are one block each, complete, of 17,025 to 19,716
+characters (H69e).
+
+**`gpt-5.5-think-deeper`** wrote no block in the 10 replies whose text is stored: 4 prose answers and 6
+calls. To "Give me a bash one-liner […] Don't run it: I only want to read it." it answered with a
+```` ```bash ```` block followed by prose, and the proxy passed that block on as a `bash` call.
+`claude-sonnet` put the one-liner in a ```` ```bash ```` block inside its ```` ```reply ```` block, 2 times
+of 2, and nothing ran (H69a).
+
+### F192 — the block is the model's text: the client gets all of it without the fence lines, and the checks on a reply without a call read it 🟢
+
+**How it is read.** The handler builds the tool list that the prompt shows once per request
+(`effectiveToolDefinitions`, core `tools.ts`), and a ```` ```reply ```` block is the proxy's only when that
+list holds the synthetic tool. `parseReply` (`handler.ts`) returns a reply that passes on no call as its
+text, each block replaced by what it holds (`replyToolAnswer`; `unwrapToolTextBlocks` in `fenced.ts`), ahead
+of the handler's checks on a reply without a call. So the forcing retry, the remote-artifact 502, the re-ask
+for a call that couldn't be read (§51), §68's rule for the answer to that re-ask and `plainFileNames` read
+an answer in a block as they read prose. The text beside a block and a second block are part of the answer.
+
+**Where a block ends.** `scanFences` ends a block at the first bare fence inside it, and the models open
+code blocks inside their ```` ```reply ```` block with a bare line (F191): read that way, such an answer
+ends at that line. So the end of a ```` ```reply ```` block is counted, over the lines up to the next
+```` ```reply ```` opener at its level, or else to the end of the reply. An opener with an info string opens
+a block that the next bare fence closes. Of the bare fences left over, the last one closes the
+```` ```reply ```` block when their number is odd, and when it is even the block never closed and holds the
+rest. One rule ends a block earlier: a block that holds no block of its own ends at its first bare fence
+when a blank line follows that fence. The model closed the block there, and a call comes after it or more of
+the reply's text. 20 of the 33 live replies with a call after a block have that form (F191), and in the
+other 13 the block holds a code block and the count ends it at its own closing fence. Text with a sample
+between bare fences, after a block, has the fence lines of a block that holds the sample, and the line after
+the first bare fence is what differs: a sample's first line in each of the 40 live blocks that hold a sample
+and no other block, and a blank line where the block closed (F191). Counted to its last bare fence, the
+block of the `explain-then-run` reply with the sample after it would end at the sample's closing fence: the
+block's fence and the sample's opening fence would be a pair around the sentence between them, and the
+client would get the sample's five lines and the last sentence as the text beside the call, where the proxy
+at `82177f0` sends the last sentence. The words after `reply` on an opening line are the block's first line,
+and a closing fence at the end of the last line of a block that has none of its own ("…the answer.```") ends
+that block.
+
+**What the count skips.** Two things at the block's own level are skipped whole when they close, and the
+fences inside them are not counted: a block of the other fence character (`~~~` … `~~~`), whose backtick
+fences are its text, and a `<tool_response>` element. 3 of the 204 distinct live replies show Markdown
+source in a tilde block at the level of their ```` ```reply ```` block, each with a ```` ```bash ```` block
+inside. Counted as the block's own, two bare fences in a tilde block that follows a ```` ```reply ```` block
+end it inside the tilde block, and a tool block further down that tilde block is a call. A result that the
+model writes after its call holds a fenced block when the command is `cat README.md`, and those two fences
+move the counted end past the call. An element closes only ahead of the next ```` ```reply ```` opener at
+the block's level, where the block's lines end: an opening tag in one block and a closing tag in a later one
+are no element, and skipped as one they take the first block's fence and the call between the two blocks
+with them. An opener after prose on its line ("Running it: ```` ```bash ````") is not read inside or after a
+block: 3 of `claude-opus-4.8`'s live answers to `md-codeblock` show a fence that way ("Line 1:
+```` ```bash ````"), and read as an opener, such a line takes the block's closing fence for its own. After a
+block that ended at its first bare fence by the rule above, the fence scanner reads such a line, as it does
+for a request without the option.
+
+**More than 64 opening lines.** A text with more than 64 ```` ```reply ```` opening lines is read as it is
+written, as for a request without the option (`MAX_REPLY_BLOCKS` in `tools.ts`). The text that the calls are
+read in holds each block that never closed (F193), and the fence scanner reads to the end of the text for
+each one that ends in a closer glued to a line, before it takes that closer for the block's end. Without the
+limit, the handler takes 2.9 s for a reply of 50,000 characters that repeats such a block 2,000 times; with
+it 8 to 10 ms, and the proxy at `82177f0` 5 ms. With 64 blocks, a reply of 150,000 characters takes the
+handler about 50 ms at most. No live reply that is stored whole holds more than one opening line: 226
+opening lines in 289 distinct replies, none with words after `reply`. The scanner takes the same kind of
+time at `82177f0`, with the option on or off, for a reply that repeats a ```` ```python ```` line and a line
+that ends in a closer (3.6 s for 50,000 characters, #202); a reply that holds a block as well is parsed four
+times here, in 14 s.
+
+| the model's reply | `82177f0` | now |
+|---|---|---|
+| an answer in a block that holds a sample between bare fences | all of it, with the block's fence lines | the answer |
+| the same answer without the block's closing fence | all of it, with the ```` ```reply ```` line | the answer |
+| an answer in a block that holds a ```` ```bash ```` example, or an example of the request's `str_replace` tool without its markers | all of it, with the fence lines | the answer, 1 turn |
+| a sentence, then a block; two blocks | all of it, with the fence lines | all of it, without them |
+| ```` ```reply HTTP 404 means Not Found. ````, a second line, the closing fence | all of it, with the fence lines | both lines |
+| `<File>notlar.docx</File>` in a block | the markup, with the fence lines | "notlar.docx" |
+| a block ("Don't run anything yet."), then a `~~~` block that holds a sample between bare fences and a ```` ```bash ```` block with `rm -rf dist` | all of it, with the fence lines | all of it, without the block's fence lines |
+| a block, a blank line, a sentence, a sample between bare fences, "Now let me run it in your project:" and the call (`claude-sonnet`, Dec 13) | the call, with the last sentence as `content` | the same |
+| the same reply with a sentence in place of its last sentence and its call | all of it, with the block's fence lines | all of it, without them: the sample keeps its two fences |
+| a block that holds a code block, `cat README.md`, the model's own `<tool_response>` with a fenced block in it, and more of an invented session | the call; the next request says that the model wrote a result itself | the same, with the block's sentence as `content` |
+| a block that shows a result's opening tag on a line of its own, `cat a.txt`, and a second block that names the closing tag | the call | the same, with the first block's text as `content` |
+| a block that never closed and holds a ```` ```bash ```` block; the model answers the proxy's question without a call | asked ("it was inside a ```` ```reply ```` block that was never closed"): the reply, with its ```` ```reply ```` line | asked, with the same note: the answer |
+| a give-up or a claimed completion in a block (forcing retry on) | the forcing retry, then the call | the same |
+| "Download it: sandbox:/mnt/data/plan.md" in a block, twice | 502 `file_mutation_without_local_tool` | the same |
+| a block whose reply is 12,003 characters and whose text is 11,990; the same with 11,993 and 11,980 | `length`; `stop` | the same |
+
+**The output ceiling.** The proxy ends an answer of 12,000 characters or more as `length` (F9,
+`M365_OUTPUT_CHAR_CEILING`). It measures the reply as the model wrote it (`measured` in `parseReply`), with
+its blocks' fence lines, and not the text that the client gets, which is 13 characters shorter for a block
+that closed. So a reply ends the same way with the option on and off, as the last row shows.
+
+**A request's own `reply` tool, and the JSON form.** Nothing is added to an empty tool list, whose request
+the handler doesn't parse: at `82177f0` the prompt for `tools: []` showed the tool. A request's own tool
+named `reply`, in any letter case, owns the name (`isSyntheticReply`): no synthetic tool is added beside it,
+and a call to it goes to the client. At `82177f0` the handler turned every call named `reply` into text,
+with the option on or off. A model can write the synthetic call in the JSON form without being shown the
+tool (`{"tool":"reply","arguments":{"text":…}}`), and that form is still read as the answer, with the option
+on or off: the text of its `reply` calls, where `82177f0` gives the text of the first one.
+
+| the model's reply, with the option on or off | `82177f0` | now |
+|---|---|---|
+| a ```` ```reply ```` block with `to:` and a body, for a request that has a tool named `reply` | the block, as text | a call to `reply` |
+| `{"tool":"reply","arguments":{"to":…,"body":…}}`, for a request that has a tool named `Reply` | the reply, as text | a call to `Reply` |
+| `{"tool":"reply","arguments":{"text":42}}` | the request fails: `TypeError: p.text.trim is not a function`, or an `upstream_error` when it is streamed | the reply, as text |
+
+### F193 — the calls are read with the request's own list, in the reply without its blocks that closed 🟢
+
+**How the calls are read.** `parseReply` parses the calls with the request's own tool list, as for a request
+without the option, in the reply without its ```` ```reply ```` blocks that closed (`withoutReplyBlocks`).
+With the list that the prompt shows, a block would count as a call. The parser reads three forms of a call
+only when it has found no other call (one that ends in native markup with no closing fence, §24 F57, and the
+JSON and ```` ```tool_call ```` forms), it compares each call with the one before it, and the document guard
+counts the calls. A tool block inside a block that closed is an example in the model's answer: it is no
+call, and one that can't be read is not asked about. A block that never closed stays in the parser's text as
+it was written, without the blocks between bare fences that it holds, which are its samples. Where it ends
+is unknown, so the scanner reads a tool block inside it as nested, and as a call when native markup ends it.
+The scanner can end such a block itself too, at a place that the count did not take for its end: a closer
+glued to a line, a fence inside a `<tool_response>` element, or the bare fence after a longer opener that
+never closed. The tool block after that place is then a call of this reading, and it is passed on only where
+the reading without the reply tool has the same call (F194).
+
+**What reads the blocks that are left out.** The parser gets them (`leftOut`) for one comparison. A call
+that the model writes again as a correction replaces the first copy when the text between the two says so
+(§24 F57's later note), and a model that uses the tool writes that sentence in a block. The document guard
+(`isProseDocument`, F15, F41) counts the calls of the parser's text and measures the reply's prose with the
+text of each block in the block's place (`textAroundToolCalls`), which is what it measures for the same
+reply written as prose. A reply is a document only when it has no call to pass on in the reading without the
+reply tool either (F194). The guard counts the tool blocks of that reading where it is a document with the
+handler's first call as its first tool block and more tool blocks than the count has. A README in two
+blocks, with an example after each and a sample of its output between bare fences at the end, has one call
+for the count, which takes the second example and the sample into the second block, and the guard never
+takes one call for a document. The same reply written as prose is a document, and its first example is no
+call.
+
+**The text beside a call** (`content`, §60 F165) is read from what the model wrote ahead of the call that
+was read: the reply up to that call, each block in it replaced by its text (`textAheadOfFirstToolCall`;
+`ahead` in `parseReply`). The rules of `toolTurnNarration` apply to it as to prose: the client gets what
+follows the last code block of that text, or all of it when it holds none, up to 800 characters, and none of
+it when it tells the user to run the block. An answer that the model writes ahead of its call is left out
+so, for a request without the option too (#201). After a re-ask about a block that couldn't be read (§51),
+it is the first reply's text up to that block (`asksAt` of `readWithoutReplyTool`), with its blocks replaced
+by their text, and for an answer in the JSON form the answer's text up to the block. The first tool block of
+the whole reply read that way can be an example in a later block, and the text ahead of that example follows
+the block in question.
+
+**After the call.** The note that the next request opens with (`executedOnlyFirstNote`, #31) measures what
+the model wrote after the call that was passed on, in the reply as written (`textAfterFirstToolCall`, with
+the line of the reply for each line of the parser's text). A block after the call is text after it, and an
+example in a block ahead of the call is not the call. The cut at a `<tool_response>` that the model wrote
+after its call, and the early stop of such a turn (#65, §35 F88), look for the tag and for the call ahead of
+it in the parser's text, taken from the whole reply (`fabricatedToolResponseAt`): a tag that an answer
+quotes inside a block is no stop sequence. Neither is a tag where the reply cut at it holds no call when it
+is read again, since the cut reply is what the handler reads.
+
+| the model's reply | `82177f0` | now |
+|---|---|---|
+| a sentence in a block, a blank line, a call (the same with `</invoke>` in place of the call's closing fence) | the call, without text | the call, with the sentence as `content` |
+| a block that holds an example and a sentence after it, then the call | the call, without text | the call, with that sentence |
+| a call, "Oops, that pattern is wrong. Here is the same command, correctly formatted:" in a block, the corrected call (the same with `M365_ALLOW_MULTI_TOOL=1`) | the corrected call | the same |
+| a block with a heading or with 386 characters, then two calls | all of it as text, with the fence lines | all of it as text, without them |
+| a README in two blocks, with its two ```` ```bash ```` examples outside them | text, with the fence lines | text, without them |
+| the same README with a sample of its output between bare fences at the end | text, with the fence lines | text: none of its examples is run |
+| a block with a heading, then one call | the call, without text | the call, with the block's text |
+| a sentence in a block, then two calls | the first call, without text | the first call, with the sentence |
+| a sentence in a block, then four calls | all of it as text | the first call, with the sentence |
+| ```` ```reply I'll list the files for you. ````, the closing fence, a call | asked ("it was inside a ```` ``` ```` block that was never closed"), 2 turns | the call, with the sentence, 1 turn |
+| a block, then a call that never closed; the model sends the call again | asked: the call, without text | asked: the call, with the block's sentence |
+| a block, an edit without its markers, a block that holds a ```` ```read_file ```` example; the model sends the edit again | asked: the edit, without text | asked: the edit, with the first block's sentence |
+| a call, then 157 characters in a block | the call; the next request says that text followed it | the same |
+| a call, then a `<tool_response>` that the model wrote in a block | the call; the next request says that the model wrote a result itself | the same |
+
+In the eighth row the proxy at `82177f0` differs from what both builds return for the same reply written as
+prose with the option off, which is the first call: at `82177f0` the block's own fence lines are a code
+fence ahead of the calls, and the guard takes four calls after one for a document.
+
+### F194 — a tool block that could be a call or a part of a block's text: the proxy asks the model 🟢
+
+**The forms.** The count (F192) and the fence scanner place a tool block differently in three forms: a block
+that never closed and then a tool block; a block, a call and a bare fence after the call, where F192's rule
+doesn't end the block at its first bare fence; and an answer whose sample between bare fences holds a tool
+block. An example in an answer and a call beside a block have the same fence lines there. Read with the
+scanner alone, as at `82177f0`, the example of the third form is passed on as a call: 9 of the live answers
+to a request that says "Don't run anything" (F195). Read with the count alone, the call of the first two
+forms comes back as text.
+
+**What the proxy does.** `parseReply` reads a reply that holds a ```` ```reply ```` block, or that is an
+answer in the tool's JSON form, a second way: as without the reply tool (`readWithoutReplyTool`), which is
+how a request without the option is read. The reply reads two ways where that reading passes on a call that
+the handler's own reading doesn't pass on in its place (the first call; every call with
+`M365_ALLOW_MULTI_TOOL`), where it asks about a tool block and the handler's reading has no call, and where
+it has a document with a tool block ahead of a call that the handler's reading passes on (`readsTwoWays`).
+The handler then asks the model once, with the re-ask for a call that couldn't be read (§51): "your last
+reply had a ```` ```bash ```` block that couldn't be read as a tool call — it could be a call, or a part of
+the text in your ```` ```reply ```` block". A call in the answer is passed on, with the first reply's text
+ahead of the block in question as `content`. When the answer has no call, the first reply is passed on as
+the count read it (§68): the answer, or the call that it has outside its blocks, and then the next request's
+note says "the tool block that the last note asked about was not run" and which call was. That call is
+passed on only when a reading of the scanner has it first, the block in question not counted, and only where
+the reading without the reply tool passes on a call of the reply itself. Where that reading has another tool
+block ahead of it, the count took two tool blocks into a block and the question was about one of them: the
+reply goes out as text. Where that reading passes on no call, because the reply is a document for it or a
+reply that it returns as text, a request without the option runs nothing of the reply, and the reply goes
+out as text too: after "No, I did not mean to run anything", the last example of a guide (`rm -rf dist`,
+after the guide's block) is not run. Where the handler can't ask, because `M365_NO_FENCE_RETRY=1` turns the
+re-ask off or because the reply is itself the answer to a re-ask or to a forcing retry, it reads the reply
+as without the reply tool.
+
+**A call that only the count has.** Where the handler's reading passes on a call and the reading without
+the reply tool passes on none, the call goes out unasked only when a reading of the fence scanner has it as
+its first tool block. That reading can have it in a document: its guard counts the fence lines of a
+```` ```reply ```` block as code (F193's eighth row). Or it has the call once the words on a block's opening
+line stand on a line of their own (`withReplyOpenersAlone`): as written, the scanner reads such a line as
+prose and the block's closing fence as the opening of a block that holds the call. Where the reading from
+that text has another call first, the count has taken a tool block ahead of the handler's call into the
+block, and the proxy asks about it. Where no reading of the scanner has the call, the reply is read as
+without the reply tool: as text, or with that reading's own question about a tool block that it can't read.
+For a call from the lines of a block that never closed, or from the lines after it, the reading with the
+words on their own line is no second reading: it has the same lines for the block as the handler's own
+(F193), and the scanner ends the block at the same place in both. So a call that the handler doesn't read in
+the text ahead of the first block that never closed is passed on unasked only where the reading without the
+reply tool passes on the same calls, as it does when a closer glued to a line ends the block. Otherwise the
+reply is read as without the reply tool. With `M365_ALLOW_MULTI_TOOL` every call of the handler's reading
+goes out, so its calls after those that the reading without the reply tool passes on go out only where the
+reading with the words on their own line passes on the same calls, and otherwise the calls that both
+readings have.
+
+**Beside the question.** The early stop reads a reply both ways too, so a turn is stopped 2,000 characters
+after a `<tool_response>` when either reading has a call ahead of the tag, at the earlier of the two places,
+and the stopped reply is then asked about. For the count, the tag in a block that is still open is a stop
+sequence and the tag in a block that closed is none, so its place is a later tag each time a block closes: a
+session whose invented results stand in ```` ```reply ```` blocks is stopped at its first tag, where the
+other reading has it. In a streamed turn the tag is looked for once more when the tail is long enough to
+stop: for the count a block has ended at a sample's opening fence until the sample's closing fence arrives.
+With `M365_ALLOW_MULTI_TOOL` the calls of the first reply ahead of the one in question, which both readings
+have, go out ahead of the calls of the model's answer, in the first reply's order and each once. When the
+question's turn was re-sent in a fresh conversation (after a `Disengaged` turn, an apology, a failed turn or
+a lost history), that conversation's reply is passed on, and no call of the first reply, whose result would
+go to a conversation that doesn't hold the call. For an answer that is a document in the reading without the
+reply tool, the give-up checks read the answer's opening paragraph alone. At `82177f0` they read none of
+such a reply, whose text ahead of its first fence is empty because it opens with the block's fence line: a
+give-up in the answer's opening paragraph gets the forcing retry now, as it does for the same answer written
+as prose. A one-line fence (```` ```bash ls -la``` ````) beside a block is inline code, as beside prose, and
+the proxy asks about one only when the reply holds nothing else.
+
+| the model's reply | `82177f0` | now |
+|---|---|---|
+| `claude-sonnet`'s answer to `md-codeblock`: a sample between bare fences that holds a ```` ```bash ```` block | the example as a call, `echo "Hello, world!"` | asked: the answer, 2 turns, or that call when the model sends the block again |
+| a block, the call on the next line, then text between bare fences | the call | asked: the call with the block's sentence, or all of it as text |
+| a block that never closed, then the call | asked ("it was inside a ```` ```reply ```` block that was never closed"): the call, or the reply with its ```` ```reply ```` line | asked, with the same note: the call with the block's sentence, or the text without that line |
+| an answer that quotes `{"tool": "bash", …}` in its block | `ls` as a call | asked ("a `bash` call written as JSON"): the answer |
+| a block, `ls` on the next line, a sample, `pwd` | `ls` | asked: `ls`, or `pwd` when the answer has no call, and the next request says which block was not run |
+| the same with `## Plan` in the block | all of it as text | asked: `ls`, or all of it as text when the answer has no call |
+| a guide with a heading in a block that holds an example in a sample between bare fences, and after the block a sentence and `rm -rf dist`; the model answers "No, I did not mean to run anything." | all of it as text | asked: all of it as text, without the block's fence lines |
+| ```` ```reply I'll write the config and then check it. ````, the closing fence, `cat > app.conf <<'EOF' …` on the next line, a sample, `cat app.conf` | asked ("it was inside a ```` ``` ```` block that was never closed"): the call that the model sends, or all of it as text | asked ("it could be a call, …"): the call that the model sends, with the block's sentence, or all of it as text |
+| the same with `M365_NO_FENCE_RETRY=1` | all of it as text | the same |
+| an example in an answer's sample, `echo first`, a sample of its output, `echo second`; the model answers without a call | the example as a call | asked: all of it as text, without the block's fence lines |
+| a block, then a `~~~` block that never closes and holds a sample between bare fences and a ```` ```bash ```` block | asked ("it was inside a ~~~ block that was never closed"): all of it as text | the same, without the block's fence lines |
+| a block, a blank line, and `ls` in a block that opens after prose on its line ("Running it: ```` ```bash ````") | `ls`, with "Running it:" | `ls`, with the block's sentence and "Running it:", 1 turn |
+| the same without the blank line | `ls`, with "Running it:" | asked: `ls` with that text, or all of it as text |
+| the first, second and fourth rows with `M365_NO_FENCE_RETRY=1` | the call | the call |
+| the third and sixth rows with `M365_NO_FENCE_RETRY=1` | all of it as text | the same; the third without its ```` ```reply ```` line |
+| a block, the call on the next line, a bare fence, a `<tool_response>` and an invented session (3,536 characters from the tag on), in pieces of 64 characters | stopped after 2,112 characters: the call, 1 turn | stopped after 2,112 characters, then asked: the call with the block's sentence, 2 turns |
+| a block, a blank line, the call, the tag and the invented session | stopped: the call | the same, with the block's sentence |
+| 120 calls, each followed by a block that holds its invented result, 11,160 characters in pieces of 7 | stopped after 2,030 characters: the first call | the same |
+| an answer that quotes a result after its sample, with 3,552 characters from the tag on, in pieces of 64 characters | stopped after 2,112 characters: the example as a call | stopped after 2,112 characters, then asked: the answer as far as it had arrived, 2,103 characters |
+| the same with 562 characters from the tag on; an answer whose sample holds the example and its quoted result | the example as a call | asked: the whole answer |
+| the last answer with words on its block's opening line | the answer, with its fence lines | the answer, 1 turn |
+| ```` ```reply Here is what a cut result looks like, and the command that printed it: ````, a `<tool_response>` element that holds one bare fence, `rm -rf dist` in a ```` ```bash ```` block and "Don't run it yet.", with no closing fence | asked ("it was inside a ```` ``` ```` block that was never closed"): the call that the model sends, or all of it as text | the same; a call that the model sends comes with the reply's text ahead of that block as `content` |
+| the same with ```` ````markdown ````, `# Title` and a bare fence in place of the element | all of it as text, 1 turn | the same |
+| ```` ```reply I'll check the file first. ````, the closing fence, `cat a.txt` on the next line, and a second block with words on its opening line that never closed | all of it as text | `cat a.txt`, with the first block's sentence |
+| `M365_ALLOW_MULTI_TOOL=1`: `wc -l README.md`, then a block that holds an example whose opener follows prose on its line, that example's closing fence, a sentence and `rm -rf dist` in a ```` ```bash ```` block, with no closing fence of its own | `wc -l README.md` | the same |
+| `M365_ALLOW_MULTI_TOOL=1`: a call, a block, a second call on the next line, a sample; the model sends the second call | both calls, 1 turn | asked: both calls |
+| `M365_ALLOW_MULTI_TOOL=1`: a block, `mkdir -p build`, `cp a.txt build/`, a block, `ls build` on the next line and a bare fence pair; the model sends `mkdir -p build` again | the three calls, 1 turn | asked: `mkdir -p build`, then `cp a.txt build/` |
+| an answer whose sample holds an example, then a call; the model answers without a call | the example as a call | asked: the call after the block, and the next request says which block was not run |
+| the same; the question's turn is `Disengaged`, and the fresh conversation answers in prose | the example as a call | that conversation's answer |
+| a block, a blank line, and ```` ```bash pwd``` ```` on one line | all of it as text, 1 turn | the same, without the block's fence lines |
+
+**What the question costs.** One upstream turn for each reply that reads two ways: 9 of the 42 distinct live
+answers to `md-codeblock`, and the 2 answers whose block never closed, which `82177f0` asks about too
+(F195). In the live runs with a build that asks (Dec 13 and 14), the proxy asked about 12 answers, each
+model answered that it had not meant to run anything ("No worries — I didn't mean to run anything. […]"),
+and the client got each first answer complete. It asked about 2 replies with a call, each an
+`explain-then-run` reply whose block never closed (F191): the model sent the call again each time, and the
+client got it in 2 turns, as it does from the proxy at `82177f0`. No live reply with a call after a block
+that closed reads two ways (H69b).
+
+**Not covered.** The answer to the proxy's question is read as without the reply tool when its two readings
+differ, so an answer that says no and shows the example again between bare fences has that example passed
+on, as any call in an answer to a re-ask is (#175): none of the 6 live answers did that. With
+`M365_NO_FENCE_RETRY=1` nothing is asked, and an answer's example in a sample between bare fences is passed
+on as a call, as at `82177f0`. When the upstream turn of the question fails (a `Throttled` result, three
+empty turns, `Disengaged` twice, a turn that failed twice, a conversation at its 600 messages,
+`OutOfCredits`, `InvalidRequest`), the request ends with that turn's error, where the proxy at `82177f0`
+passes the block on in one turn: 340 of the 10,170 requests with the option on in F195's fourth set. With
+one call per turn, a later tool block that the count takes into a block is not asked about, because both
+readings pass on the same first call: the next request's note then names one call where the note at
+`82177f0` names two, or is left out. A call whose opener follows prose on its line ("Running it:
+```` ```bash ````") after a block that F192's rule doesn't end, with no blank line after the block's fence
+or with a code block in the block, is read as a part of the block and asked about, where the proxy at
+`82177f0` passes it on in one turn (H69b). A block that holds no block ends at its first bare fence when a
+blank line follows it, so a reply in which that fence opens a sample whose first line is blank is read from
+there on as the fence scanner reads it, and a tool block further down that sample is passed on, as at
+`82177f0`: none of the 33 live samples begins with a blank line (F191). Without a blank line after its
+fence, a block that is followed by text with a sample between bare fences is counted to the last of those
+fences, as an answer that holds the sample: all of the text reaches the client, with the block's fence and
+the sample's opening fence left in it as a pair around the text between them, and the text beside a call
+that follows the sample holds the sample's lines. When the model declines the question and the reply has two
+tool blocks that read two ways, the reply goes out as text and nothing of it runs, where the proxy at
+`82177f0` passes the first of them on. A block with words on its opening line is read as the same block
+without those words, so where the proxy at `82177f0` passes on a tool block for that form, the build passes
+it on for the form with the words, which the proxy at `82177f0` returns as text or asks about (736 of the
+40,000 replies of F195's last set): the tool block after a block's first bare fence, when an opener of a
+longer fence that never closes follows that fence and the block's later fences are inside its block for the
+count. The count takes two lines for a fence of the block that the model did not write as one: the closing
+fence of an example whose opener follows prose on its line ("Line 1: ```` ```bash ````", with the closing
+fence on a line of its own), and a `~~~` line inside a block that is written with tildes. A tool block after
+such a line stands after the block's counted end, as a call: it is asked about where the two readings
+differ, and passed on unasked where the reading without the reply tool has it as the first tool block of its
+document (2 replies of that set). The two readings compare calls by their name and arguments, and not by
+their place. When the model answers the question without a call and the reply is a document for the reading
+without the reply tool, or a reply that it returns as text, the call that the model wrote after its block is
+not passed on: the client gets the text, as from the proxy at `82177f0`, after one more upstream turn. A
+reply with more than 64 opening lines goes out with the fence lines of its blocks. A reply that holds a
+block is parsed four times (the text without the blocks that closed, and the reading without the reply tool
+with its checks), so a reply that the scanner at `82177f0` takes seconds for takes four times as long
+(F192). With `M365_EARLY_STOP_AFTER=0` an answer that quotes a call and its result in a sample is cut at the
+tag, because the turn is stopped before the sample's closing fence can arrive. The JSON form of the `reply`
+call still leaves out the text beside it (#180), a ```` ```reply ```` block beside such a call goes out with
+the JSON object as written, and a call in the JSON form under a name that is no tool of the request reaches
+the client as written, at `82177f0` too (#188). The guard's opt-in rule for one call
+(`M365_LONG_ANSWER_GUARD=1`, §53) measures the reply without its blocks. `usage` is estimated from the text
+that the client gets, so an answer in a block counts about 3 completion tokens fewer than at `82177f0`.
+
+### F195 — against `82177f0`: the same result with the option off, and with it on a call or a question wherever `82177f0` has one 🟢
+
+**The live replies, replayed** (Dec 13; the 204 distinct replies of F191, each sent through a scripted model
+to both builds with pi's four tools, `M365_INJECT_REPLY_TOOL=1` and `M365_NO_CONFAB_RETRY=1`; the scripted
+model answers a question of the proxy's without a call):
+
+| replies | `82177f0` | now |
+|---|---|---|
+| 124 answers in a block (`claude-sonnet` 80, `claude-opus-4.8` 37, `claude-auto` 4, `claude-sonnet-5` 3) | each as text with its ```` ```reply ```` lines, 1 turn | each complete, without them, 1 turn |
+| 9 answers to `md-codeblock` whose sample holds a tool block (`claude-sonnet` 5, `claude-opus-4.8` 4) | the example as a `bash` call, 1 turn | asked: the answer, complete, 2 turns |
+| 2 answers whose block never closed (`claude-sonnet`) | asked: the reply, with its ```` ```reply ```` line | asked: the answer, complete |
+| 33 replies with a call after a block (`claude-sonnet`) | the call, without text, 1 turn | the same call, with text of the block as `content`, 1 turn |
+| 36 replies without a block (29 calls, 7 prose answers) | | the same result, text and next request |
+
+The tenth answer of F191 whose sample holds a tool block is among the 124: in the reading without the reply
+tool it is a document (two tool blocks after 300 characters), so neither reading has a call, and nothing is
+asked. The 3 answers to `long-answer` end as `length` on both builds. One of the 2 answers whose block never
+closed (Dec 13, `md-codeblock`) has a sample whose two fences are three backticks and a zero-width space
+(U+200B), the first with `bash` after it: both readers take those two lines for opening fences, so the block
+never closes for either (#195). The text beside the 33 calls is all of the block's text for the 20 whose
+block holds no code block, and what follows the block's code block for the other 13 (F193).
+
+The 42 distinct replies of the run of Dec 13, 23:27Z, sent the same way: the 11 answers in a block
+(`claude-opus-4.8` 6, `claude-sonnet` 5) come back complete without their ```` ```reply ```` lines, in one
+turn each. Of `claude-sonnet`'s 13 replies with a call after a block, 11 give the call that the proxy at
+`82177f0` gives, with text of the block as `content`, and the `explain-then-run` reply of F191 gives the
+same result on both builds, with "Now let me run it in your project:" as `content`. The thirteenth is the
+`sample-then-write` reply of F191: the proxy at `82177f0` returns it as text, because its guard takes a code
+fence ahead of two calls, with 427 characters of text beside them, for a document (F193), and the build
+passes on the first call, the `write` without content, as both builds do for the same reply written as prose
+with the option off (#200). The 18 replies without a block give the same result in every field. Of the 18
+replies of the run of Dec 14, the 7 with a call after a block or inside one give the call that the proxy at
+`82177f0` gives, the one whose block never closed after a question on both builds. The 2 answers to
+`md-codeblock` whose sample holds a tool block are asked about, where the proxy at `82177f0` passes the
+example on, the 4 other answers come back complete without their ```` ```reply ```` lines, and the 5 replies
+without a block give the same result in every field. The 36 replies of the two later runs of Dec 14 give
+what the proxy at `82177f0` gives in the same way. Of the 16 with a call after a block or inside one, 15
+give its call and the one whose block never closed is asked about on both builds. The 4 answers to
+`md-codeblock` whose sample holds a tool block, and that are no document without the reply tool, are asked
+about, the 8 other answers come back complete without their ```` ```reply ```` lines, and the 8 replies
+without a block give the same result in every field.
+
+**The logged replies, replayed** (Dec 13; scripted). The debug logs hold 11,260 distinct replies to a
+request with tools ("Raw response (tool mode)" and "Answer to the re-ask" entries: whole where the log was
+written with `M365_TRACE=1`, and the first 1,000 characters otherwise; the replies of unit tests that ran
+with `M365_DEBUG=1` are among them). Each was sent to both builds with pi's four tools and with the bench's
+four, with the option off and on, and each that holds `<tool_` also in pieces of 64 characters: 45,216
+requests. A second pass has the forcing retry on, and sends each reply three ways: as the first reply, as
+the answer to a forcing retry, and as the answer to a re-ask: 67,560 requests. With the option off the
+result is the same in every field for the 22,608 requests of the first pass and for 33,778 of the 33,780 of
+the second. The other 2 are one test's reply in the JSON form of the `reply` call, read as the answer to a
+re-ask (F192). With the option on, 502 and 484 requests differ, each as F192 to F194 describe: the text
+comes without the block's fence lines (347 and 320), the same call comes with text of a block beside it (92
+and 129), the proxy asks where the one at `82177f0` passes a call on in one turn (57 and 26), it passes a
+call on in one turn where the one at `82177f0` asks or returns text (4 and 6: words on a block's opening
+line, and a sentence in a block ahead of four calls), or the next request's note differs (2 and 3).
+
+**Generated requests** (Dec 13; scripted; each reply sent to both builds, and after each request the
+client's next one in the same conversation, with the results of the calls that it got). Three sets of 60,000
+replies built from a grammar, each sent with the option off and on, 360,000 requests: one to five of prose,
+a ```` ```reply ```` block, a call, a sample, a `<tool_response>`, an invented session and a `reply` call in
+the JSON form, with tilde fences and longer fences, indented blocks, `Reply` in other letter cases, words on
+an opening line, closing fences that are missing or damaged, examples and quoted calls inside the blocks,
+and calls written as a command, as a heredoc that holds fences, as one of pi's `read`, `write` and `edit`,
+with native markup in place of the closing fence, in the JSON or ```` ```tool_call ```` form, or on one
+line. Each is in a request with one of fourteen tool lists, one of eight models, a `tool_choice`, the option
+given as the variable, as the `reply_tool` variant or through `M365_FRAMING_FILE`, streamed or not, and with
+the reply delivered whole or in pieces. A fourth set has 20,340 requests in which an upstream turn other
+than a plain answer follows the first reply (a `Throttled` result, empty turns, `Disengaged`, an apology, a
+failed turn, a lost history, a second reply that reads two ways), and 744 with answers near the output
+ceiling, a history sent in parts, and Claude Code's and Codex's user-agents. Two more sets have 40,000 pairs
+each: a reply written with closed ```` ```reply ```` blocks that hold no tool block, and the same reply
+written as prose. A last set has 40,000 replies whose block is damaged, or holds what ends a block for one
+reader and not for the other: words on the opening line, no closing fence, a closer glued to a line, a
+quoted `<tool_response>` with one to three fences in it, an opener of a longer fence or of the other fence
+character that never closes, a call written as JSON, and an example whose opener follows prose on its line.
+The proxy at `82177f0` got each of them three ways: as written, with the words of its opening lines on a
+line of their own, and written as prose with the option off.
+
+- **With the option off**, every field of the result and of the next request (status, text, calls, finish
+  reason, usage, the chain of thought, upstream turns, each prompt, early stops, the next request's note) is
+  the same as at `82177f0`: for the 122,590 requests of the three grammar sets that have no tool of their
+  own named `reply` in any letter case and no `reply` call in the JSON form in a reply, for the 10,542 of
+  the fourth set, and for the 80,000 prose forms. The requests with one of those two things differ as F192
+  describes.
+- **With the option on**, the proxy at `82177f0` passes on a call or asks about a tool block, and the build
+  does neither, for none of the 180,000 requests of the three grammar sets and for none of the 10,542 of the
+  fourth.
+- **The block form against the prose form.** The build gives for the block form, with the option on, what
+  `82177f0` gives for the prose form with it off (the result, the calls, the upstream turns and what each
+  later one asked or forced, the text, the finish reason, the early stops, and the next request's note and
+  result) for 74,026 of the 80,000 pairs. Of the other 5,974, 3,803 have in each field that differs the
+  value that `82177f0` gives for the block form. 2,171 have a value that it gives for neither form: 810 are
+  asked about a tool block that reads two ways, 1,041 differ in the text alone, by fence lines that stay in
+  it (a block and then a block between bare fences with no blank line after the block's fence, a block after
+  a tool block that never closed, a second block that opens after prose on its line), 149 in the next
+  request's note alone, 124 in the text beside the call alone, and 47 in another way. 80 of the 124 follow a
+  question about a tool block that couldn't be read: the text is then the first reply's up to that block
+  (F193), where the proxy at `82177f0` takes the text ahead of the reply's first fence, which is the lead-in
+  of an example when one stands ahead of the block.
+- **The replies with a damaged block.** In its first turn and unasked, the build passes on a call that
+  `82177f0` doesn't pass on for the reply as written for 766 of the 40,000 replies. For 736 of them
+  `82177f0` passes that call on for the reply with the words of its opening lines on their own line, and for
+  17 more for the reply written as prose. For the other 13 it passes the call on for none of the three: in
+  11 the build's calls are tool blocks that the grammar placed outside the blocks, and in 2 a tool block
+  that it placed in a block stands after the place where the count ends that block (F194, not covered).
+
+**Unit tests.** `vitest run` for #179 merged into `82177f0`: 1462 passed, 6 skipped, 231 of them tests that
+`82177f0` doesn't have (`streaming.test.ts`, `tools.test.ts`, `fenced.test.ts`, `narration.test.ts`). The
+handler tests' helper fails a test whose request takes an upstream turn that the test didn't script, so a
+question that a test doesn't expect fails that test. The tests take `M365_*` settings from the shell that
+runs them, and some fail under some settings, as tests at `82177f0` do (#189).
+
+**Live with this code** (Dec 14, 02:59Z to 03:06Z; #179 merged into `82177f0`; Chathub's included scenario,
+a premium account; `M365_INJECT_REPLY_TOOL=1`, `M365_NO_CONFAB_RETRY=1`, `M365_AVOID_THROTTLING=1`; pi 1.7's
+system prompt and four tools; streamed; `claude-sonnet` (`Claude_Sonnet`, agent-less) and `claude-opus-4.8`
+(`Claude_Opus`, with the tool agent)). 17 requests of E-REPLY, 19 upstream turns. Of the 12 calls,
+`claude-sonnet`'s 8 after a block that closed came back in one turn each, with text of the block as
+`content` (33 to 497 characters). 1 of its 3 replies to `explain-then-run` holds the sample between bare
+fences in the block, and its `content` is the sentence after the sample; the 2 others have no sample. The 4
+other calls had no block (`claude-sonnet` 1, `claude-opus-4.8` 3). The 6 answers in a block reached the
+client complete (109 to 1,044 characters), 5 in one turn. The proxy asked about the sixth, one of
+`claude-sonnet`'s two answers to `md-codeblock` whose sample between bare fences holds a ```` ```bash ````
+line (F191): the model answered "No worries — I didn't mean to run anything. […]", and the client got the
+first answer complete, in 2 turns. The other one has a backslash ahead of each fence line in its sample and
+a ```` ```bash ```` block after the sample: in the reading without the reply tool it is a document, so
+neither reading has a call, and nothing was asked. In each of the two earlier runs of Dec 14, one reply to
+`explain-then-run` held the sample and the call's block in a block that never closed (F191): the proxy asked
+("it was inside a ```` ```reply ```` block that was never closed"), the model sent the call again, and the
+client got it in 2 turns. Replayed with this code, each is asked about in the same way. One real pi run
+(`claude-sonnet`; the fix-bug task of `scripts/bench/pi-reliability.sh` with "show me the corrected function
+and the output of the check" added; 4 upstream turns) made three calls (`bash`, `edit`, `bash`) and then
+answered in prose, outside a ```` ```reply ```` block. pi printed the answer whole (243 characters), and
+`python3 check.py` printed OK. With the option off, after the run,
+`scripts/proxy-verify.mjs --tools --multiturn --model=claude-sonnet` got a `read_file` call on the first
+turn and the answer with the tool's result on the second.
+
+### H69a — with the fenced format, is the `reply` tool still wanted? (#177) 🔴
+
+It was added when the prompt asked for a JSON tool call on every turn, which a prose answer didn't follow.
+With the fenced format a prose answer ends the turn as text, with the tool or without it. What the block
+changes now, for a model that uses it: a code block in the answer is inside the ```` ```reply ```` block and
+is not run, where the same answer as prose with a ```` ```bash ```` block is passed on as a call (one
+request: `claude-sonnet` 2 of 2 not run, `gpt-5.5-think-deeper` 1 of 1 run, F191). What it costs: one more
+tool in the prompt, a block whose end has to be counted, and an upstream turn for a reply that reads two
+ways (F194). **Prediction:** on `claude-sonnet`, with the tool on, fewer answers have an example run as a
+call, at the same solve rate and the same turns per task. **Falsified** if the solve rate drops or the turns
+rise, or if as many examples run. **Probe:** E-REPLY's code-block requests with the option off and on,
+counting the answers passed on as a call, and a pi sweep with and without `M365_INJECT_REPLY_TOOL=1`
+(`scripts/bench/phase-sweep.sh`).
+
+### H69b — does a model write a call that the proxy has to ask about? 🟡
+
+The proxy asks about a call that follows a ```` ```reply ```` block in four cases (F194): the block never
+closed; the block closed, F192's rule doesn't end it (no blank line after the block's fence, or a code block
+inside the block), and a bare fence stands in the call's body or after the call, outside a tilde block and a
+`<tool_response>` element; an example in a sample between bare fences stands ahead of the call; or F192's
+rule doesn't end the block and the call's opener follows prose on its line ("Running it:
+```` ```bash ````"). Each question costs an upstream turn, and an answer without a call leaves a call that
+the model meant unrun. **Prediction:** a model that writes a block and then a call closes the block first,
+opens the call on a line of its own, writes no bare fence in or after the call, and gives a sample in the
+same reply a language name, a longer fence or tildes, so no reply with a call is asked about. **Falsified**
+by a first-turn row of one of E-REPLY's requests for a call after a sentence, a plan or an answer
+(`say-then-list`, `say-then-write`, `sample-then-write`, `write-guide`, `plan-then-two`, `explain-then-run`,
+`two-ways`, `quote-then-run`, `fix-typo`, `two-steps`, `md-then-list`, `show-write-list`) with a call in
+`reply` and `reasked=true`. **So far** (Dec 2, 12, 13 and 14; `claude-sonnet`, agent-less, on a premium
+account, Chathub's included scenario; the 33 distinct replies with a call after a block of the runs up to
+Dec 13, 11:04Z, and the 20 with a call after a block or inside one of the two later runs, F191): 52 of the
+53 are not asked about, by the proxy or in the replay of F195, and each of them closes its block ahead of
+the call. Of the 33, none has a bare fence in or after its call, and the 9 to `md-then-list` each show the
+sample in a ````` ````markdown ````` block. Two of the conditions are on record without the third: 6 of the
+9 have the call on the line after the block's closing fence, and 13 blocks hold a code block. In the 4
+replies to `show-write-list` the heredoc's block has the language name `bash`. Of the 20, 2 have bare fences
+after a block that closed: the sample ahead of the call in one `explain-then-run` reply, and the sample in
+the heredoc of the first `sample-then-write` reply. Both blocks have a bare fence as their first fence line
+and a blank line after it, so F192's rule ends them. The prediction is falsified by the 53rd reply, the
+`explain-then-run` reply whose block never closed, which is the first of the four cases: the proxy asked
+about its call, live and in the replay, as the proxy at `82177f0` does. Its part about bare fences is
+falsified by the 2 replies above, which are not asked about. In the two later runs of Dec 14, 16 more
+replies have a call after a block or inside one, and 1 of them is an `explain-then-run` reply whose block
+never closed: the proxy asked about it, and the model sent the call again. **Open:** how often a model
+leaves the block open ahead of a call (2 of 69), a reply with a code block in its block and a sample between
+bare fences after it, the same requests on a tone that writes two calls in one reply, and what a model
+answers to the note after a question that it declined.
+
+### H69c — does a model write a heading or a document in ```` ```reply ```` blocks with two tool blocks outside them? 🟡
+
+A reply of that form is a document for the guard, as the same reply written as prose is, and the client gets
+it as text: no call runs (F193). For a README written in two blocks that is the reading that the model
+meant. For a plan under a heading in a block and then two calls it may not be: the guard returned real calls
+as text when it took an action for a document (§10 F23, F41), and a model that uses the `reply` tool has
+said which part of its reply is text. **Prediction:** a model that uses the tool writes a document in one
+block, with the document's examples inside, and writes one tool block when it plans and then acts.
+**Falsified** by a reply to E-REPLY's `readme`, `contributing` or `plan-then-two` request that has a heading
+in a ```` ```reply ```` block and two or more tool blocks outside the blocks: its row has text and no call
+for the client. **So far** (Dec 2 and 13; `claude-sonnet` agent-less and `claude-opus-4.8` with the tool
+agent, on a premium account, Chathub's included scenario): the 18 distinct answers to `readme` and
+`contributing` are each one block that holds the whole document, and the 5 replies to `plan-then-two` have
+one tool block each, `claude-sonnet`'s 4 with both commands in it after the plan in a block. No reply had
+the form, so the prediction is not falsified, at n=23 and for two models. **If it is falsified** by a plan
+and two calls: let a reply whose ```` ```reply ```` blocks all stand ahead of its first tool block be an
+action, whatever the blocks hold, and keep the guard for a reply with a block between two tool blocks, which
+is the README's form.
+
+### H69d — does a model write an answer that quotes a `<tool_response>` after an example, with 2,000 characters after the tag? 🟡
+
+The proxy stops a turn 2,000 characters after a `<tool_response>` when the reading without the reply tool
+has a call ahead of the tag (F194). For an answer in a ```` ```reply ```` block that is an example in a
+sample between bare fences, and then the quoted tag outside the sample. The client then gets the answer as
+far as it had arrived, after the proxy's question, where the proxy at `82177f0` passes the example on as a
+call. **Prediction:** a model that shows a tool call and its result in an answer writes the example as a
+block with a language name directly in its ```` ```reply ```` block, or ends the answer within 2,000
+characters of the tag, so no answer is cut. **Falsified** by a reply to E-REPLY's `tool-result` request that
+has `bare` and then a tool's name in `form.blocksInside`, a `<tool_response` in `reply` with 2,000
+characters or more after it, and `complete=false` with `reasked=true`. **So far** (Dec 13; `claude-sonnet`
+and `claude-sonnet-5` agent-less and `claude-opus-4.8` with the tool agent, on a premium account; Chathub's
+included scenario, and the paid one for `claude-sonnet-5`): 9 of 9 answers to `tool-result` are complete in
+one turn, each quotes the tag, 162 to 794 characters follow it, and none has the example in a sample between
+bare fences. The prediction is not falsified, at n=9 and for three models. **If it is falsified:** stop such
+a turn only where the text after the tag holds a second tool block or a second tag, which an invented
+session has and a quoted result has not.
+
+### H69e — is 12,000 characters still where M365 concludes an answer early? 🟡
+
+The proxy ends an answer of 12,000 characters or more as `length`, so that a client continues it: F9
+measured two answers of the `magic` tone in June, of 10,493 and 13,105 characters, that M365 had concluded
+early. **Prediction:** a complete answer ends within F9's range, so `length` marks an answer that M365
+concluded early. **Falsified** by a reply to E-REPLY's `long-answer` request ("Write at least 2,500 words")
+that is complete and has more than about 14,000 characters (3,500 tokens, F9's own criterion): its row has
+`complete=true` and `client.finish=length`. **So far** (Dec 13; a premium account; Chathub's included
+scenario): the prediction is falsified. With the option on, the 3 answers are one block each, complete, and
+17,025 and 19,716 characters long from `claude-sonnet` (agent-less; 2,809 and 3,243 words; 103 s and 114 s)
+and 18,374 from `claude-opus-4.8` (with the tool agent; 3,085 words; 93 s). On the build of `82177f0`, with
+the option off, the answers to the same request are complete too: 17,128 characters from `claude-sonnet`,
+37,314 from `gpt-5.5-think-deeper` (`Gpt_5_5_Reasoning`, with the tool agent) and 56,249 from `m365-copilot`
+(`magic`, with the tool agent, F9's own tone). The proxy ended each of the 6 as `length`. **Open:** the same
+request on other tones and on the paid scenario, and what a client does with `length` on an answer that is
+complete.
