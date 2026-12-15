@@ -42,6 +42,7 @@ export interface OpenClawConfig {
 const MODEL_DISPLAY_NAMES: Record<string, string> = {
   "gpt-6.2-sol": "GPT-6.2 Sol",
   "gpt-6.2-astra": "GPT-6.2 Astra",
+  "gpt-6.3-astra": "GPT-6.3 Astra",
   "gpt-6-astra": "GPT-6 Astra",
   "gpt-6-think-deeper": "GPT-6 Think Deeper",
   "gpt-6-sol": "GPT-6.0 Sol",
@@ -78,6 +79,7 @@ const MODEL_DISPLAY_NAMES: Record<string, string> = {
 const REASONING_MODELS = new Set([
   "gpt-6.2-sol",
   "gpt-6.2-astra",
+  "gpt-6.3-astra",
   "gpt-6-astra",
   "gpt-6-think-deeper",
   "gpt-6-sol",

@@ -162,6 +162,13 @@ const MODEL_TONES: Record<string, string> = {
   "gpt-6.2-sol": "Gpt_62_Sol_Reasoning",
   "gpt-6.2-astra": "Gpt_62_Astra_Reasoning",
 
+  // GPT-6.3 Astra: probed live 2026-12-15 (one Chathub turn on the included
+  // scenario) — `Gpt_63_Astra_Reasoning` answers (`pong`, origin DeepLeo), like
+  // GPT-6.2 Astra. Agent behaviour untested, so it is not in
+  // AGENTLESS_TOOL_TONES; check with scripts/agent-tone-probe.mjs before
+  // assuming the tool path. Self-ID not yet confirmed.
+  "gpt-6.3-astra": "Gpt_63_Astra_Reasoning",
+
   // GPT-6 Astra, a usage-billed (Copilot credits) model. Gated like
   // `Gpt_6_Reasoning`: the BotConnection apology on the included scenario,
   // served on the paid one (PAID_SCENARIO_TONES) and over StreamHub (F121). The
