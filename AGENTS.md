@@ -672,6 +672,14 @@ the magic tone, which does not tool-call right now and confabulates "no
 file-reading tool is available to me" — that is upstream's current state, not a
 regression, so don't chase it (re-confirmed 2/2 on 2026-09-21; §9 F-route).
 
+## Optional local agent instructions
+
+When working in this repository, check whether `AGENTS.local.md` exists at
+the repository root. If present, read and follow it alongside this file.
+It contains installation-specific instructions and must remain untracked.
+Never stage, commit, or publish `AGENTS.local.md` or files it identifies
+as private. Review staged changes before pushing.
+
 ## Conventions
 
 - Conventional Commits (`fix:`, `feat:`, `docs:`, `chore:`, `build:`). No `Co-Authored-By` lines.
