@@ -162,11 +162,31 @@ const MODEL_TONES: Record<string, string> = {
   "gpt-6.2-sol": "Gpt_62_Sol_Reasoning",
   "gpt-6.2-astra": "Gpt_62_Astra_Reasoning",
 
-  // GPT-6.3 Astra: probed live 2026-12-15 (one Chathub turn on the included
-  // scenario) — `Gpt_63_Astra_Reasoning` answers (`pong`, origin DeepLeo), like
-  // GPT-6.2 Astra. Agent behaviour untested, so it is not in
-  // AGENTLESS_TOOL_TONES; check with scripts/agent-tone-probe.mjs before
-  // assuming the tool path. Self-ID not yet confirmed.
+  // GPT-6.2 (the web client's model selector lists `Gpt_62_Chat` as "GPT-6.2";
+  // docs §70 F196, §71). On a premium account on 2026-12-14 the tone served on
+  // Chathub's included and paid scenarios and over StreamHub's `officeweb`,
+  // agent-less on each and with the tool agent on both Chathub scenarios. On
+  // the paid scenario and under `officeweb` it self-IDed as GPT-6.2 with an
+  // April 2026 cutoff. On the included one it self-IDed as the GPT-5 chat model
+  // with a June 2024 cutoff, and, like `Gpt_5_5_Chat` there, answered "unknown"
+  // when asked who was elected pope in May 2025 (§71 F201, F202). So the tone
+  // is in PAID_SCENARIO_TONES. A non-premium account is refused it on every
+  // route (`PremiumModelUnavailableForLicense`). On that premium account no
+  // route's turn lowered a metering key, and no map of either kind of account
+  // had a key for the tone.
+  "gpt-6.2": "Gpt_62_Chat",
+
+  // GPT-6.3 Astra. StreamHub's validator rejected the tone on 2026-11-17 (docs
+  // §45 F121); on 2026-12-14 it served a premium account on Chathub's included
+  // and paid scenarios and over StreamHub, and self-IDed as the GPT-6 reasoning
+  // model with a 2025-12 cutoff. The web client's model selector doesn't list
+  // it. A non-premium account is refused it on both scenarios
+  // (`PremiumModelUnavailableForLicense`), and that account's metering map
+  // carries `GPT63AstraQuery*` at 0; a premium account's maps have no such
+  // key, and its turns lowered none (docs §70 F196). Routed on the included
+  // scenario, like GPT-6.2 Astra. The tool agent serves it on both scenarios on
+  // a premium account, and a non-premium account gets the licence refusal with
+  // the agent too, not the dead route (F197), so it is in neither agent set.
   "gpt-6.3-astra": "Gpt_63_Astra_Reasoning",
 
   // GPT-6 Astra, a usage-billed (Copilot credits) model. Gated like
@@ -280,6 +300,13 @@ const PAID_LICENSE_TYPE = "Premium";
  * `Claude_Auto` is here for `Claude_Sonnet_5`'s reason: the model it names,
  * Opus 5.5, answers on the paid scenario, and on the included one the tone
  * self-IDs as a GPT model, which nothing should map (docs §62).
+ *
+ * `Gpt_62_Chat` is here for the same reason: on the paid scenario it self-IDs
+ * as GPT-6.2, the model its selector item names, and on the included one it
+ * self-IDs as the GPT-5 chat model and, like `Gpt_5_5_Chat` there, didn't know
+ * who was elected pope in May 2025 (docs §71). Sending it here takes no route
+ * from any account: a non-premium account is refused the model on both
+ * scenarios.
  */
 export const PAID_SCENARIO_TONES: ReadonlySet<string> = new Set([
   "Claude_Opus",
@@ -287,6 +314,7 @@ export const PAID_SCENARIO_TONES: ReadonlySet<string> = new Set([
   "Gpt_6_Reasoning",
   "Gpt_6_Astra_Reasoning",
   "Claude_Auto",
+  "Gpt_62_Chat",
 ]);
 
 /**
@@ -683,7 +711,7 @@ export function meteredBudgetOf(model: string): MeteredBudget | null {
   return null;
 }
 
-/** The env var naming a budget's fallback model. GPT-6.1 Sol's and GPT-6.2 Sol's budgets have none. */
+/** The env var naming a budget's fallback model. The GPT-6.x Sol and GPT-6.3 Astra budgets have none. */
 export const PRIORITY_ACCESS_FALLBACK_ENV: Readonly<Partial<Record<MeteredBudget, string>>> = {
   opus: "M365_OPUS_FALLBACK_MODEL",
   "sonnet-5.5": "M365_SONNET_FALLBACK_MODEL",

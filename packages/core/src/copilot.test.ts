@@ -290,6 +290,66 @@ describe("GPT-6.2 Sol and Astra, GPT-6 Astra, Claude Fable (§45)", () => {
   });
 });
 
+describe("GPT-6.3 Astra (§70)", () => {
+  it("routes gpt-6.3-astra on the included scenario, with no budget in meteredBudgetOf", () => {
+    // Both scenarios served it on a premium account, whose metering map has no GPT63AstraQuery
+    // key; a non-premium account is refused it on both (F196).
+    expect(getAvailableModels()).toContain("gpt-6.3-astra");
+    expect(getToneForModel("gpt-6.3-astra")).toBe("Gpt_63_Astra_Reasoning");
+    expect(PAID_SCENARIO_TONES.has("Gpt_63_Astra_Reasoning")).toBe(false);
+    expect(getScenarioForModel("gpt-6.3-astra")).toEqual(INCLUDED);
+    expect(meteredBudgetOf("gpt-6.3-astra")).toBeNull();
+  });
+
+  it("sends its tool requests with the agent, which served it on both scenarios (F197)", () => {
+    resetAgentRoutes();
+    expect(AGENTLESS_TOOL_TONES.has("Gpt_63_Astra_Reasoning")).toBe(false);
+    expect(PREMIUM_ONLY_AGENT_TONES.has("Gpt_63_Astra_Reasoning")).toBe(false);
+    expect(toneUsesToolAgent("Gpt_63_Astra_Reasoning")).toBe(true);
+    expect(requestUsesAgent("gpt-6.3-astra", true)).toBe(true);
+    expect(requestUsesAgent("gpt-6.3-astra", false)).toBe(false);
+  });
+});
+
+describe("GPT-6.2 (§71)", () => {
+  afterEach(() => {
+    delete process.env.M365_TRANSPORT;
+  });
+
+  it("routes gpt-6.2 on the paid scenario, where Gpt_62_Chat self-IDs as GPT-6.2, with no budget in meteredBudgetOf", () => {
+    // On the included scenario the tone self-IDed as the GPT-5 chat model and, like Gpt_5_5_Chat, didn't
+    // know who was elected pope in May 2025; on the paid one it did (F202). A non-premium account is
+    // refused it on both, and no route's turn lowered a metering key on a premium account (F201).
+    expect(getAvailableModels()).toContain("gpt-6.2");
+    expect(getToneForModel("gpt-6.2")).toBe("Gpt_62_Chat");
+    expect(PAID_SCENARIO_TONES.has("Gpt_62_Chat")).toBe(true);
+    expect(getScenarioForModel("gpt-6.2")).toEqual(PAID);
+    expect(getScenarioForTone("Gpt_62_Chat")).toEqual(PAID);
+    expect(meteredBudgetOf("gpt-6.2")).toBeNull();
+    expect(priorityAccessFallbackModel("gpt-6.2")).toBeNull();
+    // The other GPT-6.2 tones stay on the included scenario.
+    expect(getScenarioForModel("gpt-6.2-sol")).toEqual(INCLUDED);
+    expect(getScenarioForModel("gpt-6.2-astra")).toEqual(INCLUDED);
+  });
+
+  it("goes under StreamHub's pair over StreamHub, where it self-IDed as GPT-6.2 too, and without the agent", () => {
+    process.env.M365_TRANSPORT = "streamhub";
+    expect(getTurnRouting("gpt-6.2")).toEqual({ transport: "streamhub", ...getStreamHubScenario() });
+    expect(STREAMHUB_MODELS.has("gpt-6.2")).toBe(false);
+    // StreamHub carries no declarative agent, so its tool requests go agent-less there.
+    expect(requestUsesAgent("gpt-6.2", true)).toBe(false);
+  });
+
+  it("sends its tool requests with the agent, which served it on both scenarios (F203)", () => {
+    resetAgentRoutes();
+    expect(AGENTLESS_TOOL_TONES.has("Gpt_62_Chat")).toBe(false);
+    expect(PREMIUM_ONLY_AGENT_TONES.has("Gpt_62_Chat")).toBe(false);
+    expect(toneUsesToolAgent("Gpt_62_Chat")).toBe(true);
+    expect(requestUsesAgent("gpt-6.2", true)).toBe(true);
+    expect(requestUsesAgent("gpt-6.2", false)).toBe(false);
+  });
+});
+
 describe("Opus routing", () => {
   afterEach(() => {
     delete process.env.M365_SCENARIO;
@@ -397,13 +457,15 @@ describe("Opus routing", () => {
     delete process.env.M365_SONNET_FALLBACK_MODEL;
   });
 
-  it("has no fallback for GPT-6.1 Sol's or GPT-6.2 Sol's budget, whatever the other variables say", () => {
+  it("has no fallback for the GPT-6.x Sol or GPT-6.3 Astra budgets, whatever the other variables say", () => {
     expect(PRIORITY_ACCESS_FALLBACK_ENV["gpt-6.1-sol"]).toBeUndefined();
     expect(PRIORITY_ACCESS_FALLBACK_ENV["gpt-6.2-sol"]).toBeUndefined();
+    expect(PRIORITY_ACCESS_FALLBACK_ENV["gpt-6.3-astra"]).toBeUndefined();
     process.env.M365_OPUS_FALLBACK_MODEL = "claude-opus-4.8";
     process.env.M365_SONNET_FALLBACK_MODEL = "claude-sonnet-5";
     expect(priorityAccessFallbackModel("gpt-6.1-sol")).toBeNull();
     expect(priorityAccessFallbackModel("gpt-6.2-sol")).toBeNull();
+    expect(priorityAccessFallbackModel("gpt-6.3-astra")).toBeNull();
     delete process.env.M365_OPUS_FALLBACK_MODEL;
     delete process.env.M365_SONNET_FALLBACK_MODEL;
   });
