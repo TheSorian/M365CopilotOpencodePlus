@@ -672,22 +672,6 @@ the magic tone, which does not tool-call right now and confabulates "no
 file-reading tool is available to me" — that is upstream's current state, not a
 regression, so don't chase it (re-confirmed 2/2 on 2026-09-21; §9 F-route).
 
-## Local authentication customizations
-
-Some installations maintain private authentication customizations outside
-version control. When integrating upstream changes:
-
-- Inspect local changes in `packages/core/src/auth.ts` before merging.
-- Preserve any references to locally maintained, private authentication modules.
-- Check that authentication changes remain compatible with standard installations.
-- Run authentication tests and build checks after resolving conflicts.
-- Never stage, commit, or push private authentication modules, credentials,
-  organization-specific selectors, or private authentication tests.
-- Do not assume that a successful build proves authentication works at runtime.
-
-These precautions also apply when preparing public commits: review staged
-changes separately from private working-tree modifications.
-
 ## Conventions
 
 - Conventional Commits (`fix:`, `feat:`, `docs:`, `chore:`, `build:`). No `Co-Authored-By` lines.
