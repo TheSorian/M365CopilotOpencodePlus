@@ -125,6 +125,7 @@ try {
         Write-Info "No he tocado nada."
         exit 1
     }
+    $beforeMain = (git rev-parse HEAD).Trim()
 
     # --no-tags: a upstream le han movido una etiqueta (v0.2.0) y el fetch normal
     # muere con "would clobber existing tag", que aqui se leeria como "no hay red".
@@ -215,6 +216,24 @@ try {
     }
 
     $null = git branch --quiet -d $tmp 2>$null
+
+    Write-Step "Modelos nuevos en OpenCode"
+    try {
+        $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+        $syncScript = Join-Path $repo "scripts\sync-opencode-models.mjs"
+        if ($nodeCmd -and (Test-Path $syncScript)) {
+            $nodeExe = $nodeCmd.Source
+            if (-not $nodeExe) { $nodeExe = $nodeCmd.Name }
+            & $nodeExe $syncScript --since $beforeMain | Out-Host
+            if ($LASTEXITCODE -ne 0) {
+                Write-Note "el sync de modelos de OpenCode salio con codigo $LASTEXITCODE"
+            }
+        }
+    }
+    catch {
+        Write-Note "no pude sincronizar los modelos de OpenCode: $($_.Exception.Message)"
+    }
+
     Write-Host ""
     Write-Good "actualizado. Reinicia el proxy (start-m365.cmd) para usar la version nueva."
     Write-Info "si quieres un punto de recuperacion:  git tag stable-$date; git push origin stable-$date"

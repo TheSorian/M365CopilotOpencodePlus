@@ -200,12 +200,29 @@ proxy que arrancar, `1` no lo hay (y el lanzador para en vez de arrancar a media
 
 ## La lista de modelos que ves en OpenCode
 
-No la pone el proxy: `/v1/models` anuncia siempre las 34 claves de `MODEL_TONES`,
+No la pone el proxy: `/v1/models` anuncia siempre todas las claves de `MODEL_TONES`,
 porque el proxy no sabe qué cuenta tiene delante. La lista que sale en OpenCode es
 la del `models` del provider `m365` en `~/.config/opencode/opencode.jsonc`, y por eso
 cada equipo tiene la suya. Eso sobrevive a las actualizaciones; tocar `packages/`
 para filtrar, no: el arranque hace `git pull` y `pnpm build`, así que el parche se
 pierde o bloquea la actualización.
+
+Cuando una actualización trae modelos nuevos, `scripts/sync-opencode-models.mjs` los
+añade solos a la configuración de OpenCode (lo llaman `self-update.ps1`,
+`update-upstream.ps1` y, en Linux, `m365-auto-update`). Solo añade los que no estaban
+en el commit anterior al que se compara (`--since`), así que no vuelve a meter los
+Claude que este tenant tiene comentados a propósito, y no toca nombres, límites ni
+comentarios del resto. Antes de escribir guarda un `opencode.jsonc.bak-AAAA...` al
+lado. La primera vez, si se lanza a mano sin `--since`, guarda la lista actual como
+línea base en `~/.config/opencode-m365/opencode-models.json` y no añade nada hasta la
+siguiente. Se puede probar sin escribir:
+
+    node scripts\sync-opencode-models.mjs --dry-run
+
+Busca la configuración por `--config`, `M365_OPENCODE_CONFIG` / `OPENCODE_CONFIG`, la
+carpeta global (`%APPDATA%\opencode`, `~/.config/opencode` o `$XDG_CONFIG_HOME/opencode`),
+y los `opencode.json(c)` / `.opencode/opencode.json(c)` del proyecto y directorios
+superiores. Para añadir a mano todos los modelos que falten: `--all`.
 
 Para saber qué modelos sirve de verdad una cuenta hacen falta turnos: el catálogo
 del servidor todavía no se ha encontrado (`docs/hypotheses.md`, "Nov 11 2026 - is

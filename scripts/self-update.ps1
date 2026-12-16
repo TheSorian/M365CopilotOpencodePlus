@@ -133,6 +133,29 @@ function Invoke-Pnpm([string]$Task) {
     return $LASTEXITCODE
 }
 
+# Añade a los opencode.json(c) del equipo los modelos nuevos que llegan con la
+# actualizacion. Si se conoce el commit anterior, se compara con el para no
+# volver a meter modelos que el usuario dejo fuera a proposito.
+function Invoke-OpenCodeSync([string]$Since) {
+    try {
+        $syncScript = Join-Path $repo "scripts\sync-opencode-models.mjs"
+        if (-not (Test-Path $syncScript)) { return }
+        $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+        if (-not $nodeCmd) { return }
+        $nodeExe = $nodeCmd.Source
+        if (-not $nodeExe) { $nodeExe = $nodeCmd.Name }
+        $syncArgs = @($syncScript)
+        if ($Since) { $syncArgs += @("--since", $Since) }
+        & $nodeExe @syncArgs | Out-Host
+        if ($LASTEXITCODE -ne 0) {
+            Write-Note "el sync de modelos de OpenCode salio con codigo $LASTEXITCODE; sigo con lo que hay"
+        }
+    }
+    catch {
+        Write-Note "no pude sincronizar los modelos de OpenCode: $($_.Exception.Message)"
+    }
+}
+
 # --- Que hay de nuevo ----------------------------------------------------------
 
 $headResult = Invoke-Git rev-parse "HEAD"
@@ -286,6 +309,8 @@ if (-not $needInstall -and -not $needBuild) {
     # El sello puede quedarse atras tras un commit de solo documentacion: se pone
     # al dia para no repetir esta comprobacion en cada arranque.
     if ($built -ne $head) { Set-Content -Path $stampFile -Value $head -NoNewline -Encoding ASCII }
+    if ($pullDone) { Invoke-OpenCodeSync $oldHead }
+    else { Invoke-OpenCodeSync }
     exit 0
 }
 
@@ -293,6 +318,7 @@ $pnpm = Get-Pnpm
 if (-not $pnpm) {
     if (Test-UsableBuild) {
         Write-Note "no encuentro pnpm en el PATH; arranco con el build que ya hay"
+        if ($pullDone) { Invoke-OpenCodeSync $oldHead }
         exit 0
     }
     Write-Bad "no encuentro pnpm y no hay build: instala Node y pnpm (npm i -g pnpm)"
@@ -355,5 +381,7 @@ if (-not (Test-UsableBuild)) {
 
 $finalHead = (Invoke-Git rev-parse "HEAD").Lines[0]
 if ($finalHead) { $head = $finalHead }
+if ($pullDone -and $head -ne $oldHead) { Invoke-OpenCodeSync $oldHead }
+else { Invoke-OpenCodeSync }
 Set-Content -Path $stampFile -Value $head -NoNewline -Encoding ASCII
 exit 0

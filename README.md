@@ -375,6 +375,23 @@ Copy [`examples/opencode.jsonc`](examples/opencode.jsonc) to `~/.config/opencode
 `http://127.0.0.1:4141/v1` and lists only model IDs the proxy actually serves;
 `claude-sonnet` is the default because it tool-calls reliably on the agent-less path.
 
+**New models after an update.** Updates run [`scripts/sync-opencode-models.mjs`](scripts/sync-opencode-models.mjs),
+which compares `MODEL_TONES` with the previous commit (or the baseline saved in
+`~/.config/opencode-m365/opencode-models.json`) and inserts only genuinely new model IDs
+into the `m365` provider. Existing entries, comments, formatting and deliberately
+commented-out models (for example blocked Claude entries) are left untouched. It finds
+the config through `--config` / `M365_OPENCODE_CONFIG` / `OPENCODE_CONFIG`, the global
+`$XDG_CONFIG_HOME/opencode` (`~/.config/opencode`), `%APPDATA%/opencode`, and project
+`opencode.json(c)` / `.opencode/opencode.json(c)` files. Preview or run it manually with:
+
+```sh
+node scripts/sync-opencode-models.mjs --dry-run
+node scripts/sync-opencode-models.mjs            # add models not in the saved baseline
+node scripts/sync-opencode-models.mjs --all      # add every missing MODEL_TONES ID
+```
+
+A timestamped backup (`opencode.jsonc.bak-YYYYMMDD-HHMMSS`) is written before each change.
+
 **Long sessions.** Every turn draws on the account's throttle budget, about 100 turns refilled at
 ~1.6 a minute. A busy pi session can run it dry, and M365 then refuses every turn for about an hour
 (`PerUserThrottled`). Start the proxy with `M365_AVOID_THROTTLING=1` (and `M365_DEBUG=1`, so it can
