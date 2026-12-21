@@ -7083,6 +7083,72 @@ transports. Does the web client show one for GPT-6.2 Sol, and if so, which of it
 the proxy sends 43 over StreamHub), `optionsSets` or `allowedMessageTypes` turns it on? Probe: capture
 the web client's `chat_request` for a GPT-6.2 Sol turn that shows a chain of thought, then add its extra
 fields to `cot-probe.mjs`'s turn one group at a time. Falsified if the web client shows none either.
+
+**Dec 21 2026, partial (n=1 per shape).** Same worked prompt (Pell pairs, x < 200), `Gpt_62_Astra_Reasoning`,
+Chathub, agent-less, premium account without credit billing. The proxy's own request
+(`scripts/cot-probe.mjs`, `scripts/cot-probe-out/2026-12-21T17-29-31-370Z.json`) and a request shaped like
+the Windows Copilot app (its variants, including `feature.EnableChainOfThoughtClassification` and
+`feature.IsChainOfThoughtClassificationEnabled`, `scenario=officedesktop`, the app's optionsSets) both
+answered with the three pairs and neither carried a `ChainOfThoughtSummary`. Both carried one
+`Progress` / `Code` message, "Coding and executing" on the proxy request and "Programando y ejecutando"
+on the app-shaped one, with `addToChainOfThought: true`. The proxy dump
+(`frames-cot-h50a/ced83c20-9b02-4ef2-aa6a-0ca52bc70be8.ndjson`) shows that message also carries
+`hiddenText` and an adaptive card whose header is the status line and whose body is the command the
+interpreter ran: `bash -lc python -c 'from math import isqrt; …'`. That command is the more detailed
+line under the status. The app paints a message with that flag in its thinking card. The proxy drops
+the whole message: `ChainOfThoughtComposer` forwards only `contentOrigin: "ChainOfThoughtSummary"`.
+The model's own reasoning is still absent from both requests. Not settled: a captured live request from the app
+itself, and a tool turn, where the proxy attaches the agent and the code interpreter is off (F198).
+
+**Same day, the app screenshot.** The card the user attached is not the command. Its title is
+"Organizing final structure" and the line under it is "I'm focusing on creating a clear, structured
+analysis, ensuring I cite relevant sources and web references. I'll also address prior corrections
+carefully and rank sources over 30." That is a reasoning summary. A research prompt on
+`Gpt_63_Astra_Reasoning` (cite and rank three sources) got no such summary: the proxy request
+(`frames-cot-research/94d8b14c-cfb8-482d-9b0d-c0fa85d0cfb5.ndjson`) and the app-shaped request each
+carried only EarlyProgress and a `SearchResults` progress message ("Searching..." / "Buscando...")
+with `addToChainOfThought: true` and one search query. The screenshot's paragraph was not on either
+wire.
+
+**Same day, `Gpt_62_Chat` ("GPT-6.2" in the app selector, confirmed via `scripts/chathub-tones.mjs`).**
+The user confirmed the screenshot was taken with the model the app labels "GPT-6.2" (`Gpt_62_Chat`,
+distinct from "GPT-6.2 Sol" = `Gpt_62_Sol_Reasoning`). Tested `Gpt_62_Chat` on both transports (n=1 each):
+(1) proxy StreamHub (`officeweb`, `scripts/cot-probe-out/2026-12-21T17-48-05-720Z.json`, Pell prompt):
+only `EarlyProgress` and `Progress/Code`, no `ChainOfThoughtSummary`;
+(2) Windows app Chathub shape (`officedesktop` + app variants + `BingWebSearch`, Spanish hydro-dam
+ranking/citation research prompt, 44 s, 4 search queries): only `EarlyProgress` ("Echando un vistazo…")
+and `SearchResults` ("Buscando..."), no `ChainOfThoughtSummary`.
+
+**Same day, live first-party web client capture (`copilot.cloud.microsoft`, Playwright, all 164 official
+variants, `scenario=officeweb`, `licenseType=Premium`, Chathub).** Controlled matrix on two prompts:
+(A) **Code-solvable / search prompts** (n=1 each):
+- **"GPT-6.2"** (`tone=Gpt_62_Chat`, 116 s, 10 open coding models + citations, 4 Bing queries,
+  1,589 frames, `/tmp/opencode/web-gpt62-frames.ndjson`): **0 `ChainOfThoughtSummary`**, no "Reasoned for Xs"
+  card (`SearchResults` had `addToChainOfThought: false`).
+- **"GPT-6.2 Sol"** (`tone=Gpt_62_Sol_Reasoning`, 23.5 s, Pell + proof + 3 refs): UI showed *"Reasoned for 14s >"*,
+  containing ONLY `SearchResults` + `Code` ("Coding and executing", python snippet in `hiddenText`) — **0 `ChainOfThoughtSummary`**.
+- **"Think deeper"** (`tone=Reasoning`, 18 s, Pell + proof): UI showed *"Reasoned for 7s >"*,
+  clicking the arrow triggered no extra server fetch (telemetry `/events` only) and expanded ONLY
+  `Code` ("Coding and executing") — **0 `ChainOfThoughtSummary`**.
+(B) **Pure non-code distributed-systems reasoning prompt** (same exact prompt across all four, n=1 each):
+- **"Think deeper"** (`tone=Reasoning`, web, 118.9 s, `/tmp/opencode/web-td-nocode-frames.ndjson`):
+  **3 `ChainOfThoughtSummary` messages** (+5.9 s, +10.9 s, +40.8 s; *"Reasoned for 42s"* —
+  `**Considering internal file search**`, `**Considering search strategy**`, `**Evaluating output constraints**`,
+  including M365's internal Work IQ rule *"outputting sources with scores above 30"*, matching the user's screenshot).
+  Note: those 3 `ChainOfThoughtSummary` messages streamed as `type: 1` updates and were NOT restated in `type: 2`.
+- **"GPT-6.2"** (`tone=Gpt_62_Chat`, web, 37.2 s): **0 `ChainOfThoughtSummary`**, no thinking card.
+- **"GPT-6.2 Sol"** (`tone=Gpt_62_Sol_Reasoning`, web, 39.6 s): **0 `ChainOfThoughtSummary`**, no thinking card.
+- **`gpt-6.2-astra`** (`tone=Gpt_62_Astra_Reasoning`, proxy `OfficeWebPaidCopilot`, 27.6 s,
+  `scripts/cot-probe-out/2026-12-21T18-52-37-692Z.json`): **0 `ChainOfThoughtSummary`**.
+
+**Conclusion for H50a (settled & falsified for GPT-6.2 family):** Two variables both matter — **model/tone AND task**:
+1. The web client DOES show `ChainOfThoughtSummary` when the backend sends it, proving our capture works and
+   that the web client is not hiding it; and it depends on the task (when `Think deeper` delegates Pell to
+   Code Interpreter it emits 0 summaries; on a non-code reasoning task it emits 3).
+2. On the exact same non-code reasoning prompt where Microsoft's own web client emitted 3 `ChainOfThoughtSummary`
+   blocks under `Think deeper` (`tone=Reasoning`), **both `GPT-6.2` (`Gpt_62_Chat`) and `GPT-6.2 Sol`
+   (`Gpt_62_Sol_Reasoning`) emitted 0** — even in Microsoft's own official web client with all 164 variants.
+   No hidden request flag in the web client turns on `ChainOfThoughtSummary` for GPT-6.2.
 ## 51. Oct 11 2026 — dropped tool calls: the fence shapes the scanner missed, and asking again for the rest
 
 A call the parser can't read is the worst failure the proxy has: the reply goes to the harness as prose,
