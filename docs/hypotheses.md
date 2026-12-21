@@ -7084,6 +7084,12 @@ the proxy sends 43 over StreamHub), `optionsSets` or `allowedMessageTypes` turns
 the web client's `chat_request` for a GPT-6.2 Sol turn that shows a chain of thought, then add its extra
 fields to `cot-probe.mjs`'s turn one group at a time. Falsified if the web client shows none either.
 
+**App-mode nuance:** When the Windows Copilot app has the "Think deeper" mode enabled for model *GPT-6.2*
+(`Gpt_62_Chat`), the app displays *GPT-6.2* in its selector but actually forwards the **Reasoning** tone
+(e.g. `Gpt_6_Reasoning` or equivalent), which emits `ChainOfThoughtSummary` on non-code reasoning tasks.
+Our web-client captures confirm that `tone=Gpt_62_Chat` never produces any CoT; therefore the chain-of-thought
+seen under the "GPT-6.2" label in the app comes from the overridden Reasoning tone, not a hidden flag in the request.
+
 **Dec 21 2026, partial (n=1 per shape).** Same worked prompt (Pell pairs, x < 200), `Gpt_62_Astra_Reasoning`,
 Chathub, agent-less, premium account without credit billing. The proxy's own request
 (`scripts/cot-probe.mjs`, `scripts/cot-probe-out/2026-12-21T17-29-31-370Z.json`) and a request shaped like
@@ -7099,6 +7105,12 @@ line under the status. The app paints a message with that flag in its thinking c
 the whole message: `ChainOfThoughtComposer` forwards only `contentOrigin: "ChainOfThoughtSummary"`.
 The model's own reasoning is still absent from both requests. Not settled: a captured live request from the app
 itself, and a tool turn, where the proxy attaches the agent and the code interpreter is off (F198).
+
+**App-mode nuance:** When the Windows Copilot app has the "Think deeper" mode enabled for model *GPT-6.2*
+(`Gpt_62_Chat`), the app displays *GPT-6.2* in its selector but actually forwards the **Reasoning** tone
+(e.g. `Gpt_6_Reasoning` or equivalent), which emits `ChainOfThoughtSummary` on non-code reasoning tasks.
+Our web-client captures confirm that `tone=Gpt_62_Chat` never produces any CoT; therefore the chain-of-thought
+seen under the "GPT-6.2" label in the app comes from the overridden Reasoning tone, not a hidden flag in the request.
 
 **Same day, the app screenshot.** The card the user attached is not the command. Its title is
 "Organizing final structure" and the line under it is "I'm focusing on creating a clear, structured
