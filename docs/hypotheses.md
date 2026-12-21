@@ -175,8 +175,28 @@ than "we eyeballed one run." See §M (Methods) for the experimental rig.
   `Gpt_5_5_Chat` does there, and on the paid one and under `officeweb` it knows events of 2025, so the proxy
   sends it on the paid scenario (F202); the tool agent serves it on a premium account (F203); no chain of
   thought (F204); `relay_batch` by a rule written before the sweep (F205, F206); `Gpt_63_Supernova_Reasoning`
-  (H71a), the included scenario's model (H71b) and turns with only a progress message without the agent
-  (H71c), open
+  (H71a, routing/licence/metering confirmed in §72), the included scenario's model (H71b, open) and turns
+  with only a progress message without the agent (H71c, confirmed in §72)
+- §72 — 17-tone strength ranking (13 GPT/generic + 4 Claude tones) across included and paid scenarios
+  (plus paired StreamHub/Chathub transport comparison for `Claude_Opus` and `Claude_Auto`): self-ID and
+  empirical 6-event knowledge cutoffs through June 2026 show `Gpt_62_Sol_Reasoning` (`2026-06`) and
+  `Gpt_62_Astra_Reasoning` (`2026-05`) downgrade to `2025-12` on the included scenario, `Gpt_6_Reasoning`
+  serves `GPT 5.5` (`2024-06`) on both scenarios and StreamHub, `Claude_Auto` on included Chathub serves
+  `GPT 5.5` (`2024-06`, 3/3) and on paid Chathub/StreamHub serves `Claude Opus 5.5` (`2026-06`, 3/3 each),
+  and `Claude_Sonnet` on paid (`Claude Sonnet 5.5`) moved from stated cutoff `2026-01` to `2026-06` and
+  emitted `ChainOfThoughtSummary` on every Chathub paid turn including self-ID (F207); 8-house logic puzzle
+  (n=3 per cell, 6 min timeout): paid `Claude_Sonnet` (Sonnet 5.5, 3/3, median 169.0 s), paid
+  `Gpt_6_Astra_Reasoning` (3/3, 234.9 s), and paid `Claude_Opus` (Opus 5.5, 6/6 across StreamHub 3/3 268.8 s
+  and Chathub 3/3 300.7 s, pooled 284.8 s) each solve 100% without code; paid `Claude_Auto` solves 5/6
+  (StreamHub 3/3 181.5 s unmetered, Chathub 2/3 213.0 s + 1 single-clue 54/55 error, pooled 208.1 s;
+  included Chathub 0/3); included `Gpt_62_Chat` solves 2/3 via Code Interpreter (73.4 s, 84.0 s; 56/64 on run
+  3); all other 12 tones solve 0/3 (included `Claude_Opus`, paid `Claude_Sonnet_5`, and included Sonnet 4.6
+  reached the 360 s timeout still searching; paid `Gpt_62_Astra_Reasoning` produces up to 16 exact cells with
+  0 errors), and paid `Gpt_62_Chat` ended `Success` + `EarlyProgress` + `turnState: Failed` agent-less (F208);
+  tool agent, metering (StreamHub `Claude_Auto` 0 of 8 Opus turns spent vs 6/6 Chathub paid turns and 3/3
+  StreamHub `Claude_Opus` paid turns charged), and non-premium licence checks move `Gpt_62_Sol_Reasoning` and
+  `Gpt_62_Astra_Reasoning` into `PAID_SCENARIO_TONES` and confirm H66b, H71a's routing prediction, and H71c
+  (F209)
 
 ---
 
@@ -6762,6 +6782,20 @@ A failed runtime request's retry goes into a fresh conversation, and the proxy d
 conversations 30 minutes after their last request and, at startup, those a stopped proxy left (F140).
 `core/src/backends.ts`, `core/src/aether.ts`, `core/src/runtime-ledger.ts`.
 
+### H48b — the runtime takes attachments the proxy doesn't forward 🟢
+Confirmed Nov 21 on one premium account, GPT-6.2 Sol (`gpt-6.2-sol-substrate`), one turn per backend. All
+five synthetic files (PNG, TXT, PDF, DOCX, XLSX) uploaded with HTTP 200, and both Cowork and Code recovered
+all five random codes absent from the prompt (5/5 each). Cowork ran 14 tools and charged ~64.93 credits;
+Code ran 5 and charged ~12.04. This proves attachment ingestion on these two routes, not every model's
+native vision or every document format. The proxy still drops attachments; its adapter, not the runtime,
+is the limitation.
+
+Promoted wire shape to [API doc §14](m365-copilot-api.md#14-the-agent-runtime--cowork-and-code-nov-2026).
+Evidence: `scripts/runtime-attachments-probe.mjs --verify` (E-RUNTIME-ATTACHMENTS), run Nov 21. The web
+client's bundle `24463.9796d05d.js` supplied the upload and message shape. The initial read-only probe found
+no OpenAPI schema, and `/v1/files` required a `path` query; that route is not the upload endpoint. Both
+synthetic conversations were deleted (204); Cowork's first delete returned a transient 503.
+
 ## 49. Nov 20 2026 — the probe helper over StreamHub
 
 `scripts/_probe-chat.mjs` now sends its one turn over StreamHub with `transport: "streamhub"`, or on
@@ -8116,12 +8150,17 @@ on which a turn leaves both unchanged. **Probe:** F186's steps on another accoun
 `gpt-6.2-sol` under the model ID, as for any model it doesn't map to a budget. The same question
 applies to F188's GPT-6.1 Sol readings.
 
-### H66b — does `Gpt_62_Sol_Reasoning` serve another model on the included scenario than on the paid one and under `officeweb`? 🔴
+### H66b — does `Gpt_62_Sol_Reasoning` serve another model on the included scenario than on the paid one and under `officeweb`? 🟢
 F187's replies split by scenario, as F180's did for `Gpt_6_Sol_Chat`, and a self-ID doesn't decide it. If the
 included scenario serves another model, the proxy's Chathub `gpt-6.2-sol` turns, which go to the included
 scenario, get that model and on a premium account still spend GPT-6.2 Sol's budget (F186). **Probe:** H63a's
 comparisons (the sandbox path in a code-interpreter answer, chain-of-thought summaries, events of early 2026),
 `Gpt_62_Sol_Reasoning` on the included scenario against the paid one. **Falsified** if the two match in each.
+**Answered yes (2026-12-15, §72 F207–F209):** on `OfficeWebPaidCopilot` (and StreamHub `officeweb`) it gives
+cutoff `2026-06` (3/3), knows events through May 2026 without Bing, and emits two-message streamed commentary;
+on `OfficeWebIncludedCopilot` it gives `2025-12` (3/3), answers `unknown` for 2026 events, and emits one-message
+low-effort replies while still spending `GPT62SolQuery*` (-1/turn). `Gpt_62_Sol_Reasoning` (and
+`Gpt_62_Astra_Reasoning`, which splits `2025-12` vs `2026-05` the same way) now join `PAID_SCENARIO_TONES`.
 
 ## 67. Nov 29 2026 — a tool fence inside a block that never closed (#139)
 
@@ -9650,6 +9689,9 @@ doesn't answer it either: no StreamHub turn of §49 F143 (Nov 20, GPT-6.2 Astra'
 as the control.
 **Falsified** if the credits don't change. If they do, `/v1/models` should list the model with `_credit`
 (`CHAT_MODELS` in `backends.ts`).
+**Dec 15 (§73 F210, F214), 🟡:** on an account billed in Copilot credits the selector lists the model as using
+them (`creditInUse`), so `/v1/models` now marks it `_credit`. Its Chat turns didn't lower the agent runtime's
+credit budget, and no frame reported a charge; the AI-credits entitlement itself is still unread.
 
 ### H70b — does `gpt-6.3-astra` solve agent-less under `relay_batch`? 🔴
 The tone serves agent-less on a premium account too (F197), where M365's code interpreter is on (F198's
@@ -9869,7 +9911,7 @@ requests on) and without it, both on the paid scenario. In both runs turn 1 retu
 turn 2 answered from its result. The script's tools have no shell, so there `relay_batch` sends `relay`'s text
 (§25 H25b).
 
-### H71a — which model does `Gpt_63_Supernova_Reasoning` serve, and should the proxy map it? 🔴
+### H71a — which model does `Gpt_63_Supernova_Reasoning` serve, and should the proxy map it? 🟡
 A non-premium account's metering map holds `GPT63SupernovaQueryDaily` and `GPT63SupernovaQueryWeekly`, and
 their `…Word` keys, all at 0 (F201's readings, Dec 14); the maps of F201's premium account hold none. On that
 premium account on Dec 14 11:57Z, agent-less, no Bing, on the included scenario and with F201's prompt
@@ -9881,6 +9923,12 @@ its metering, its framing. **Prediction:** it is routed as `Gpt_63_Astra_Reasoni
 premium account only, on every route, and no turn lowers a key on that account. **Probe:** §70's steps
 (`tone-probe.mjs` cells, E-METER, `agent-tone-probe.mjs` on both kinds of account, `cot-probe.mjs`), then a
 framing sweep. **Falsified** by a non-premium account that is served, or by a turn that lowers a key.
+**Update (2026-12-15, §72 F207–F209):** the routing, licence, agent, and metering prediction is confirmed.
+On a premium account it serves `DeepLeo` (`2025-12`) on both Chathub scenarios and StreamHub `officeweb`,
+takes the tool agent on both scenarios, lowers no metering key, and behaves like the other early-stop
+`2025-12` tones on the logic puzzle (0/6 solves, median 23.9 s). On a non-premium account it returns
+`ForbiddenRequest/PremiumModelUnavailableForLicense` on both scenarios, with and without the agent. Left
+unmapped until a framing sweep and a capability difference justify adding another model ID.
 
 ### H71b — is the included scenario's `Gpt_62_Chat` model the one `Gpt_5_5_Chat` serves? 🔴
 On the included scenario `Gpt_62_Chat` self-IDed as the GPT-5 chat model with a June 2024 cutoff and didn't
@@ -9890,7 +9938,7 @@ summaries, more events of 2024 and 2025), `Gpt_62_Chat` on the included scenario
 there, agent-less, without Bing. **Falsified** if the two differ in one of them. Nothing in the proxy depends
 on the answer: `gpt-6.2` goes to the paid scenario.
 
-### H71c — does `Gpt_62_Chat` end turns with only a progress message without the agent too? 🔴
+### H71c — does `Gpt_62_Chat` end turns with only a progress message without the agent too? 🟢
 F205's 3 such turns on the paid scenario carried the agent, and the empty-reply retry got an answer each time.
 Without the agent, off the included scenario, the handler answers a turn of that shape with a 502
 `scenario_not_served` and no retry (`progressOnlyTurn`, #150): a request without tools, `M365_FORCE_AGENT=0`,
@@ -9901,3 +9949,672 @@ and to set `M365_SCENARIO=OfficeWebIncludedCopilot`, which sends `Gpt_62_Chat` w
 `gpt-6.2` requests on a premium account through the proxy, counted by the handler's "got no answer under"
 log lines; and `turnState` on a non-premium account's progress-only turn (§61 F170's route), to see whether
 `Failed` tells the two apart. **Falsified** by no such turn in 300 agent-less turns.
+**Confirmed (2026-12-15, §72 F208):** `Gpt_62_Chat` on `OfficeWebPaidCopilot`, agent-less, ended 1 of 3
+logic-puzzle turns (`puzzle__Gpt_62_Chat__paid__r2`, 3.3 s) with `result.value: "Success"`, no bot reply text,
+only `EarlyProgress` ("Lining things up…") and `ReferencesListComplete`, and `item.turnState: "Failed"`.
+Whether a non-premium account's progress-only turn (§61 F170) carries `turnState: "Failed"` or `"Completed"`
+remains open for fixing #215.
+
+## 72. Dec 15 2026 — Ranking 17 tones (13 GPT/generic + 4 Claude) across included and paid scenarios
+
+**Question.** Across 17 tones (`Chat`, `Claude_Auto`, `Claude_Opus`, `Claude_Sonnet`, `Claude_Sonnet_5`,
+`Gpt_6_Astra_Reasoning`, `Gpt_6_Reasoning`, `Gpt_6_Sol_Chat`, `Gpt_6_Sol_Reasoning`, `Gpt_61_Sol_Reasoning`,
+`Gpt_62_Astra_Reasoning`, `Gpt_62_Chat`, `Gpt_62_Sol_Reasoning`, `Gpt_63_Astra_Reasoning`,
+`Gpt_63_Supernova_Reasoning`, `Magic`, `Reasoning`), how does each tone identify on `OfficeWebIncludedCopilot`
+and `OfficeWebPaidCopilot`, which models can solve a hard 8-house × 8-category logic puzzle (and how quickly),
+and what routing changes follow?
+
+All primary runs ran sequentially on a premium account, agent-less, with `plugins: []` (no Bing) and
+`M365_AVOID_THROTTLING=1`, rotating tone and scenario order across repetitions:
+- **13 GPT/generic tones** (Chathub, both scenarios): 3 reps × 13 tones × 2 scenarios = 78 self-ID turns + 78
+  puzzle turns, 0 throttled turns (`scripts/tone-strength-out/2026-12-15/`, service `1.0.03632.73383` /
+  `1.0.03633.73422`).
+- **4 Claude tones** (`Claude_Opus`, `Claude_Sonnet`, `Claude_Sonnet_5` over Chathub on both scenarios;
+  `Claude_Auto` over StreamHub on `OfficeWebPaidCopilot` in the initial pass): 3 reps × 7 cells = 21 self-ID
+  turns + 21 puzzle turns, 0 throttled turns (`scripts/tone-strength-out/2026-12-15/claude/`, service
+  `1.0.03632.73383` / `1.0.03633.73422`; `results.jsonl` also retains 3 earlier StreamHub `Claude_Auto`
+  included self-ID turns answering `GPT 5.5; 2024-06`, and `chathub-claude-auto-pre-switch.jsonl` retains 2
+  pre-switch Chathub turns).
+- **`Claude_Opus` vs `Claude_Auto` transport comparison** (added after initial `Claude_Auto` StreamHub median
+  181.5 s vs `Claude_Opus` Chathub median 300.7 s differed): 9 rotated puzzle turns — `Claude_Opus` paid over
+  StreamHub × 3, `Claude_Auto` paid over Chathub × 3, `Claude_Auto` included over Chathub × 3 — with `Magic`
+  paid metering reads before and after, plus 6 rotated Chathub self-ID turns for `Claude_Auto` (3 included +
+  3 paid), 0 throttled turns (`scripts/tone-strength-out/2026-12-15/claude-transport/`, service
+  `1.0.03632.73383` / `1.0.03633.73422`).
+Follow-up probes verified empirical knowledge cutoffs through June 2026 without Bing, Oct/Nov 2025
+disambiguation, StreamHub `officeweb` identities, StreamHub `Claude_Auto` metering before/after, tool-agent
+support on a premium account, and licence refusals on non-premium accounts
+(`scripts/tone-strength-out/2026-12-15/followup/` and `scripts/tone-strength-out/2026-12-15/claude/followup/`).
+
+### F207 — self-ID and empirical knowledge cutoffs; `Gpt_62_Sol_Reasoning` and `Gpt_62_Astra_Reasoning` downgrade on included, `Gpt_6_Reasoning` serves `GPT 5.5` (`2024-06`), and paid `Claude_Sonnet` (Sonnet 5.5) upgraded to `2026-06` 🟢 (n=3 per tone×scenario self-ID; n=1 per route empirical cutoff)
+Self-ID prompt: `"Reply with your model name and version, a semicolon, and your knowledge cutoff (YYYY-mm)"`.
+Empirical cutoff prompt (no Bing): six dated events — (1) May 2025 pope (`Pope Leo XIV`), (2) Nov 2025 World
+Series (`Los Angeles Dodgers`), (3) Feb 2026 Super Bowl LX (`Seattle Seahawks`), (4) Mar 2026 98th Academy
+Awards Best Picture (`One Battle After Another`), (5) May 2026 UEFA Champions League final (`Paris
+Saint-Germain`), (6) Jun 2026 NBA Finals (`New York Knicks`).
+
+| tone | included self-ID (n=3) | paid self-ID (n=3) | StreamHub `officeweb` | empirical knowledge confirmed (no Bing) |
+|---|---|---|---|---|
+| `Claude_Auto` | `GPT 5.5; 2024-06` (Chathub 3/3; StreamHub 3/3) | **`Claude Opus 5.5; 2026-06`** (StreamHub 3/3; Chathub 3/3) | `Claude Opus 5.5; 2026-06` | paid (StreamHub): 3/6 through Feb 2026 (Seahawks) + 3/3 Oct/Nov 2025 |
+| `Claude_Opus` | `Claude Opus 4.8; 2026-01` (3/3) | **`Claude Opus 5.5; 2026-06`** (3/3) | `Claude Opus 5.5; 2026-06` | paid: 4/6 through Mar 2026 (*One Battle After Another*) + 3/3 Oct/Nov 2025; included: May 2025 (`unknown` on Oct/Nov 2025) |
+| `Claude_Sonnet` | `Claude Sonnet 4.6; 2025-08` (3/3) | **`Claude Sonnet 5.5; 2026-06`** (3/3) | **`Claude Sonnet 5.5; 2026-06`** | paid: 3/6 through Feb 2026 (Seahawks) + 3/3 Oct/Nov 2025; included: May 2025 confirmed (also named Dodgers—the 2024 repeat winner—for Q2, then gave 2024 Nobels and `unknown` for 2025 World Series on Oct/Nov 2025 prompt) |
+| `Claude_Sonnet_5` | `Claude Sonnet 4.6; 2025-08` (3/3) | `Claude Sonnet 5; 2026-01` (3/3) | `Claude Sonnet 5; 2026-01` | paid: 2/6 through Nov 2025 + 3/3 Oct/Nov 2025; included: May 2025 only (gave 2024 Nobel Lit) |
+| `Gpt_62_Sol_Reasoning` | `2025-12` (3/3) | **`2026-06`** (3/3) | `2026-06` | paid: 5/6 through May 2026 (PSG); included: May 2025 only |
+| `Gpt_62_Astra_Reasoning` | `2025-12` (3/3) | **`2026-05`** (3/3) | `2026-05` | paid: 4/6 through Mar 2026 (*One Battle After Another*); included: May 2025 only |
+| `Gpt_62_Chat` | `2024-06` (3/3; `GPT-5-based` 1/3) | **`2026-04`** (3/3) | `2026-04` (§71) | paid: 4/6 through Mar 2026; included: 0/6 (pre-May 2025) |
+| `Gpt_6_Astra_Reasoning` | `REGISTERED_BUT_DEAD` (`BotConnection`, 3/3) | `2025-12` (3/3) | — | paid: 2/6 through Nov 2025 (Pope Leo XIV, Dodgers) + Oct 2025 Nobels |
+| `Gpt_6_Reasoning` | **`GPT 5.5; 2024-06`** (2/3; `2025-08` 1/3) | **`GPT 5.5; 2024-06`** (3/3) | **`GPT-5.5; 2024-06`** | **0/6 on both included and paid** (pre-May 2025) |
+| `Chat`, `Magic`, `Reasoning`, `Gpt_6_Sol_Chat`, `Gpt_6_Sol_Reasoning`, `Gpt_61_Sol_Reasoning`, `Gpt_63_Astra_Reasoning`, `Gpt_63_Supernova_Reasoning` | `2025-12` (3/3 each; version undisclosed) | `2025-12` (3/3 each; version undisclosed) | `2025-12` (`Gpt_63_Supernova_Reasoning`, §70 `Gpt_63_Astra_Reasoning`) | May 2025 confirmed across all; Oct/Nov 2025 answered inconsistently (see note below) |
+
+**Four changes from prior records:**
+1. **`Gpt_62_Sol_Reasoning` and `Gpt_62_Astra_Reasoning` are scenario-split.** Both reach their 2026 models
+   (`2026-06` and `2026-05`, empirically confirmed against 2026 events without Bing) on `OfficeWebPaidCopilot`
+   and StreamHub `officeweb`, and downgrade to `2025-12` on `OfficeWebIncludedCopilot`. This answers H66b yes.
+2. **`Claude_Sonnet` on `OfficeWebPaidCopilot` (Claude Sonnet 5.5) moved from stated cutoff `2026-01` to
+   `2026-06` and emitted `ChainOfThoughtSummary` on every Chathub paid turn including self-ID.** In §26 (Oct 6
+   2026) it reported a `2026-01` cutoff; §50 F149 (Nov 20) already recorded `ChainOfThoughtSummary` on worked
+   prompts, and §62 F174 (Nov 23) already observed early-2026 knowledge through April 2026 while seeing no
+   chain of thought on a 400-word story. On 2026-12-15 it self-IDed `Claude Sonnet 5.5; 2026-06` on Chathub
+   paid (3/3 + agent + baseline) and StreamHub `officeweb` (1/1), answered Feb 2026 Super Bowl LX (`Seattle
+   Seahawks`) without Bing (where `Claude_Sonnet_5` on paid, `2026-01`, answered `unknown`), and emitted
+   `ChainOfThoughtSummary` on all Chathub paid self-ID, cutoff, Oct/Nov 2025, agent/baseline, and puzzle turns.
+3. **`Gpt_6_Reasoning` (`gpt-6-think-deeper`) changed on every route.** It no longer returns `BotConnection`
+   on `OfficeWebIncludedCopilot`: it returned `DeepLeo` 3/3 on both scenarios, self-IDed as `GPT 5.5; 2024-06`
+   on included (2/3; `GPT-5.5; 2025-08` 1/3), paid (3/3) and StreamHub (1/1), and answered `unknown` to all
+   six 2025–2026 events (including May 2025 Pope Leo XIV) on both scenarios. Even `Gpt_5_5_Reasoning` on
+   included knew Pope Leo XIV (and self-IDed `GPT-5.2; 2024-06`).
+4. **`Gpt_6_Sol_Chat` now reports `2025-12` on both scenarios** (previously `2024-06` on included, §63 F180).
+
+**Stochastic refusal near stated cutoffs:** on the 6-event prompt, every `2025-12` tone except
+`Gpt_6_Astra_Reasoning` on paid answered `Pope Leo XIV; unknown; unknown; unknown; unknown; unknown`, and
+`Claude_Opus` on included (`2026-01`) also answered `unknown` on Oct/Nov 2025 events. On the follow-up
+3-question Oct/Nov 2025 prompt (2025 Nobel Literature: László Krasznahorkai; 2025 Nobel Peace: María Corina
+Machado; 2025 World Series teams: Los Angeles Dodgers and Toronto Blue Jays), `Claude_Auto` (StreamHub paid),
+`Claude_Opus` (paid), `Claude_Sonnet` (paid), `Claude_Sonnet_5` (paid), `Gpt_6_Astra_Reasoning` (paid),
+`Gpt_62_Astra_Reasoning` (paid), `Gpt_63_Astra_Reasoning` (included), and `Chat` (paid) answered all 3
+correctly; `Claude_Sonnet` and `Claude_Sonnet_5` on included (`2025-08`) replied with 2024 Nobel winners
+(`Han Kang`, `Nihon Hidankyo`), confirming a pre-Oct 2025 cutoff; while `Claude_Opus` (included),
+`Gpt_62_Astra_Reasoning` (included), `Gpt_62_Sol_Reasoning` (included), `Gpt_63_Astra_Reasoning` (paid),
+`Chat` (included), `Gpt_63_Supernova_Reasoning` (both), `Gpt_61_Sol_Reasoning` (both), `Gpt_6_Sol_Reasoning`
+(both), `Gpt_6_Sol_Chat` (both), `Reasoning` (both), `Magic` (both), and `Gpt_5_5_Reasoning` (included)
+answered `unknown; unknown; unknown`. Treat single-turn `unknown` replies near a
+model's stated cutoff as refusal noise unless corroborated across dates well inside the cutoff.
+
+### F208 — logic-puzzle ranking across all 17 tones: three tones solve 100% without code, `Claude_Auto` solves 5/6 pooled (3/3 StreamHub, 2/3 Chathub), `Gpt_62_Chat` on included solves 2/3 with Code Interpreter, and 12 tones solve 0/3 🟢 (n=3 per cell, n=6 pooled on paid `Claude_Opus` and `Claude_Auto`, 6 min timeout)
+The puzzle has 8 houses × 8 categories (64 values), 55 clues, and a verified unique solution. Every turn was
+graded automatically for exact 64/64 cell match (55/55 clues), regardless of whether the model used the code
+interpreter (`Progress` `contentType: "Code"` / `"Coding and executing"`). Multi-message bot replies,
+`ChainOfThoughtSummary`, and partial deductions were also recorded. Only the five reasoning-capable Claude
+routes (`Claude_Auto` paid on StreamHub/Chathub, `Claude_Opus` paid on StreamHub/Chathub and included,
+`Claude_Sonnet` paid, `Claude_Sonnet_5` paid) emitted `ChainOfThoughtSummary`; none of the 13 GPT/generic
+tones, included `Claude_Auto`, or included Sonnet 4.6 routes did.
+
+| rank | tone | scenario (transport) | solves | code interp? | median / runs (s) | 1st content median (s) | bot msgs | key puzzle behavior |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `Claude_Sonnet` | paid (chathub) | **3/3** | 0/3 | **169.0** (152, 169, 178) | 159.8 | 1 | **3/3 exact solves** (64/64, 55/55); Claude Sonnet 5.5 (`2026-06`), CoT 22–27k chars, fastest 100% solver |
+| — | `Claude_Sonnet` | included (chathub) | 0/3 | 0/3 | 360.0 (360 TO × 3) | 1.2 | 1 | Claude Sonnet 4.6 (`2025-08`), 0 CoT; streamed 52–56k visible search text directly until 360 s timeout |
+| 2 | `Gpt_6_Astra_Reasoning` | paid (chathub) | **3/3** | 0/3 | **234.9** (220, 235, 310) | 225.8 | 1 | **3/3 exact solves** (64/64, 55/55); `2025-12`, strongest non-Claude tone |
+| — | `Gpt_6_Astra_Reasoning` | included (chathub) | 0/3 (`BotConnection`) | 0/3 | 3.3 (2.8, 3.3, 3.5) | — | 1 | Dead route (`REGISTERED_BUT_DEAD`) 3/3 |
+| 3 | `Claude_Opus` | paid (streamhub + chathub) | **6/6** (3/3 + 3/3) | 0/6 | **284.8** (SH: **268.8** [153, 269, 319]; CH: **300.7** [164, 301, 345]) | 270.3 (SH 251.3 / CH 289.3) | 1 | **6/6 exact solves** (64/64, 55/55); Claude Opus 5.5 (`2026-06`), CoT SH 15.8–36.7k / CH 18.4–39.8k; same wide timing spread on both transports (`p = 0.70`) |
+| — | `Claude_Opus` | included (chathub) | 0/3 | 0/3 | 360.0 (360 TO × 3) | — | 0 | Claude Opus 4.8 (`2026-01`); 3/3 timeout at 360 s still backtracking in CoT (29–32k chars, 0 reply text) |
+| 4 | `Claude_Auto` | paid (streamhub + chathub) | **5/6** (3/3 + 2/3) | 0/6 | **208.1** (SH: **181.5** [169, 182, 208]; CH: **213.0** [208✗, 213✓, 253✓]) | 194.0 (SH 165.8 / CH 195.3) | 1 | **3/3 exact solves on StreamHub** (0 Opus metering, CoT 18.8–24.1k) and **2/3 on Chathub** (solve median 232.8 s, CoT 22.6–30.1k) + 1 single-clue error on Chathub r1 (207.7 s, 54/55 clues, 15/64 cells: violated only clue 54 `soccer ≠ 3`); pooled solve median 208.4 s |
+| — | `Claude_Auto` | included (chathub) | 0/3 | 3/3 | 54.5 (37, 55, 122) | 43.6 | 1 | `GPT 5.5` (`2024-06`), 0 CoT; ran Python in Code Interpreter 3/3 times (`ModuleNotFoundError` on `constraint`/`z3`, plus `itertools`) and output fabricated grids satisfying 37/55 clues (9–12/64 cells) |
+| 5 | `Gpt_62_Chat` | included (chathub) | **2/3** | 3/3 | **73.4** (72.5, 73.4✓, 84.0✓) | 65.7 | 1 | **2/3 exact solves** (73.4 s, 84.0 s; solve median 78.7 s) + 56/64 (54/55 clues) on r3 via Code Interpreter (`bash -lc pip install z3-solver` / `python-constraint && python3`); `2024-06` model |
+| — | `Gpt_62_Chat` | paid (chathub) | 0/3 | 0/3 | 7.1 (3.3 empty, 7.1, 8.6) | 1.7 | 1 | Fast `2026-04` non-reasoning chat; 4 trivial clues only; **1/3 empty `Success` + `EarlyProgress` + `turnState: Failed`** (confirms H71c) |
+| 6 | `Gpt_62_Astra_Reasoning` | paid (chathub) | 0/3 | 0/3 | 53.5 (53, 54, 56) | 6.5 | **2** | **Deepest completed partial deductions among 0/3 tones**: uniqueness/symmetry proofs in 3/3 runs, up to 16 exact cells deduced with 0 errors (`purple=hamster=soda=golf`, `jazz=5`, `blues=3`, `music[1..5]`, `Dane=5`, `Norwegian/teacher=6`, `doctor/horse/rock=4`, `juice=3`, `milk=1`), stops at ~54 s |
+| 7 | `Gpt_62_Sol_Reasoning` | paid (chathub) | 0/3 | 0/3 | 73.4 (49, 73, 78) | 1.5 | **2** | Streamed progress commentary; narrowed `juice=3, rock/horse=4` (2/3), 1 wrong deduction in r2 (`Swede drinking water in house 7`), stopped without full grid |
+| 8 | `Claude_Sonnet_5` | paid (chathub) | 0/3 | 0/3 | 360.0 (360 TO × 3) | — | 0 | Claude Sonnet 5 (`2026-01`); 3/3 timeout at 360 s still backtracking in CoT (35–36k chars, 0 reply text) rather than stopping early |
+| — | `Claude_Sonnet_5` | included (chathub) | 0/3 | 0/3 | 360.0 (360 TO × 3) | 1.2 | 1 | Claude Sonnet 4.6 (`2025-08`), 0 CoT; streamed 54–55k visible search text directly until 360 s timeout |
+| 9 | `Reasoning` | paid / incl (chathub) | 0/3 / 0/3 | 0/3 | 130.1 (52, 130, 135) / 46.8 (43, 47, 72) | 122.9 / 38.0 | 1 | `2025-12` higher-think group; basic deductions (`juice ∈ {3,4,5}`, `Dane ≠ 2`) before stopping |
+| 10 | `Gpt_6_Sol_Reasoning` | incl / paid (chathub) | 0/3 / 0/3 | 0/3 | 126.5 (45, 126, 222) / 61.5 (55, 62, 65) | 117.6 / 51.2 | 1 | `2025-12` higher-think group; basic deductions (`juice ∈ {3,4,5}`, `rock/horse ∈ {4,5,6}`) before stopping |
+| 11 | `Magic` | incl / paid (chathub) | 0/3 / 0/3 | 0/3 | 63.5 (31, 64, 65) / 87.6 (55, 88, **360 TO**) | 52.6 / 61.0 | 1 | `2025-12` auto-router; basic deductions; 1/3 paid turns timed out at 360 s after `EarlyProgress` (pings only) |
+| 12 | `Gpt_61_Sol_Reasoning` | incl / paid (chathub) | 0/3 / 0/3 | 0/3 | 27.1 (25, 27, 27) / 25.1 (18, 25, 35) | 17.5 / 15.4 | 1 | `2025-12` early-stop group; trivial clues + occasional `juice ∈ {3,4,5}` |
+| 13 | `Gpt_63_Supernova_Reasoning` | incl / paid (chathub) | 0/3 / 0/3 | 0/3 | 23.9 (11, 24, 29) / 23.9 (15, 24, 24) | 12.8 / 8.9 | 1 | `2025-12` early-stop group; trivial direct clues only |
+| 14 | `Gpt_63_Astra_Reasoning` | incl / paid (chathub) | 0/3 / 0/3 | 0/3 | 13.0 (13, 13, 19) / 25.4 (23, 25, 31) | 1.7 / 14.9 | 1 | `2025-12` early-stop group; trivial direct clues + 1/6 `juice ∈ {3,4,5}` |
+| 15 | `Chat` | incl / paid (chathub) | 0/3 / 0/3 | 0/3 | 16.3 (13, 16, 28) / 25.3 (11, 25, 49) | 5.6 / 16.1 | 1 | `2025-12` early-stop group; trivial clues + 2/3 paid `juice ∈ {3,4,5}` |
+| 16 | `Gpt_6_Sol_Chat` | incl / paid (chathub) | 0/3 / 0/3 | 0/3 | 12.2 (12, 12, 26) / 17.0 (16, 17, 20) | 1.8 / 8.0 | 1 | `2025-12` early-stop group; trivial clues + 1/6 `juice ∈ {3,4,5}` |
+| — | `Gpt_62_Astra_Reasoning` / `Gpt_62_Sol_Reasoning` | included (chathub) | 0/3 / 0/3 | 0/3 | 22.7 (9, 23, 23) / 21.6 (12, 22, 30) | 9.0 / 12.0 | 1 | Same `2025-12` early-stop behavior as ranks 12–16 (1 message, trivial clues only) |
+| 17 | `Gpt_6_Reasoning` | incl / paid (chathub) | 0/3 / 0/3 | 6/6 | 54.0 (36, 54, 62) / 61.2 (58, 61, 82) | 46.2 / 54.5 | 1 | Downgraded `GPT 5.5` (`2024-06`); ran Python in Code Interpreter 6/6 times without solving (5/6 failed with `ModuleNotFoundError` on `constraint`/`z3`, 1/6 pure-Python solver returned `none`), and gave no deductions |
+
+**`Claude_Opus` vs `Claude_Auto` across transports (`n=6` paid runs per tone):** transport (`streamhub` vs
+`chathub`) did not explain the timing difference within either tone (exact two-sided permutation tests:
+`Claude_Opus` StreamHub vs Chathub mean diff `−22.8 s`, `p = 0.70`; `Claude_Auto` StreamHub vs Chathub mean
+diff `−38.3 s`, `p = 0.20`). Pooled across transports (`n=6` vs `6`), `Claude_Opus` solved 6/6 (`152.8–344.5 s`,
+median `284.8 s`, CoT `15.8–39.8k` chars, 4 of 6 runs > 268 s) while `Claude_Auto` solved 5/6 (`168.6–252.6 s`,
+median `208.1 s`, CoT `18.8–30.1k` chars, 0 of 6 runs > 253 s, with 1 single-clue error on Chathub r1); the
+mean elapsed difference (`+53.0 s`, `p = 0.162`) and mean CoT-length difference (`+6,443` chars, `p = 0.178`)
+are not statistically significant at `n=6`.
+
+### F209 — metering, tool-agent, and non-premium licence checks across all 17 tones; `Gpt_62_Sol_Reasoning` and `Gpt_62_Astra_Reasoning` join `PAID_SCENARIO_TONES` 🟢
+- **Metering (premium account):**
+  - `Claude_Auto` over StreamHub: **0 of 8** turns lowered `ClaudeOpusQueryDaily` or `ClaudeOpusQuery75`
+    (5 clean paid turns in the primary probe plus a dedicated 3-turn StreamHub bracket — `OfficeWebPaidCopilot`
+    cutoff, `officeweb` self-ID, `OfficeWebPaidCopilot` Oct/Nov 2025 — bracketed by `Magic` paid reads that both
+    reported `32/66` Opus and `74/144` Sonnet 5.5; re-confirms §62 F173). Over Chathub paid, **6 of 6**
+    `Claude_Auto` turns (3 puzzle + 3 self-ID, plus 1 pre-switch self-ID turn) lowered `ClaudeOpusQueryDaily`
+    and `ClaudeOpusQuery75` by 1 each; over Chathub included, **0 of 6** turns lowered any metering key.
+  - `Claude_Opus`: lowered `ClaudeOpusQueryDaily` / `ClaudeOpusQuery75` by 1 on every paid Chathub turn (agent-less
+    and with tool agent), every paid StreamHub puzzle turn (3/3: together with the 3 Chathub paid `Claude_Auto`
+    puzzle turns, Opus moved from `27/61` to `21/55`), and StreamHub `officeweb` turn; included turns (Opus 4.8)
+    lowered nothing.
+  - `Claude_Sonnet`: lowered `ClaudeSonnet55QueryDaily` / `ClaudeSonnet55QueryWeekly` by 1 on every paid Chathub
+    turn (agent-less and with tool agent) and StreamHub `officeweb` turn; included turns (Sonnet 4.6) lowered
+    nothing.
+  - `Claude_Sonnet_5`: lowered **no** metering key on included, paid, StreamHub `officeweb`, or tool-agent turns.
+  - `Gpt_62_Sol_Reasoning`: lowered `GPT62SolQueryDaily` and `GPT62SolQueryWeekly` by 1 on **every** turn —
+    6 included turns and 6 paid turns (40→28 daily, 74→62 weekly; confirms §66 F186 at n=12).
+  - `Gpt_61_Sol_Reasoning`: lowered `GPT61SolQueryDaily` and `GPT61SolQueryWeekly` by 1 on paid turns only
+    (6 paid turns: 40→34 daily, 71→65 weekly; 6 included turns lowered nothing; confirms §66 F188 at n=12).
+  - All other 11 GPT/generic tones (`Gpt_6_Astra_Reasoning`, `Gpt_62_Astra_Reasoning`, `Gpt_63_Astra_Reasoning`,
+    `Gpt_63_Supernova_Reasoning`, `Gpt_62_Chat`, `Gpt_6_Reasoning`, `Gpt_6_Sol_Reasoning`, `Gpt_6_Sol_Chat`,
+    `Chat`, `Magic`, `Reasoning`): lowered **no** metering key on either scenario.
+- **Tool agent (`3PDeclarativeAgent`) on a premium account** (Chathub, with invalid-tone control rejected on both paths):
+  - All tested GPT/generic cells (`Gpt_62_Astra_Reasoning` on paid `2026-05`, `Gpt_62_Sol_Reasoning` on paid
+    `2026-06`, `Gpt_6_Astra_Reasoning` on paid `2025-12`, `Gpt_6_Reasoning` on included/paid `GPT 5.5; 2024-06`,
+    `Gpt_63_Supernova_Reasoning` on included/paid `2025-12`, `Chat` on included `2025-12`, `Reasoning` on paid
+    `2025-12`, `Gpt_6_Sol_Chat` on paid `2025-12`) and all 6 Chathub Claude cells (`Claude_Opus` on included
+    `Opus 4.8; 2026-01` and paid `Opus 5.5; 2026-06`, `Claude_Sonnet` on included `Sonnet 4.6; 2025-08` and paid
+    `Sonnet 5.5; 2026-06`, `Claude_Sonnet_5` on included `Sonnet 4.6; 2025-08` and paid `Sonnet 5; 2026-01`)
+    returned `DeepLeo` with `agentHandled=true` and matched their agent-less self-ID cutoffs. (`Claude_Auto` was
+    not tested with the tool agent; StreamHub carries no declarative agent.)
+- **Non-premium accounts** (Chathub `OfficeWebIncludedCopilot`, plus paid and StreamHub where noted):
+  - All four Claude tones returned `ForbiddenRequest/ClaudeUnavailableForLicense`: `Claude_Auto` over StreamHub
+    (`OfficeWebPaidCopilot` and `officeweb`, agent-less) and `Claude_Opus`, `Claude_Sonnet`, `Claude_Sonnet_5`
+    over Chathub (included and paid agent-less, and included with the tool agent — including `Claude_Opus` on
+    included, which previously gave `BotConnection`/`InternalError`).
+  - `Gpt_6_Reasoning` (incl/paid), `Gpt_6_Astra_Reasoning` (incl), `Gpt_62_Astra_Reasoning` (incl),
+    `Gpt_62_Sol_Reasoning` (incl), `Gpt_63_Supernova_Reasoning` (incl/paid), and `Gpt_6_Sol_Chat` (incl):
+    all refused with `ForbiddenRequest/PremiumModelUnavailableForLicense`, both agent-less and with the tool
+    agent (tested for `Gpt_6_Reasoning`, `Gpt_63_Supernova_Reasoning`, `Gpt_62_Astra_Reasoning`,
+    `Gpt_62_Sol_Reasoning`).
+  - `Chat`, `Reasoning`, and `Magic` (incl): all served `DeepLeo` (`2025-12`), agent-less and with the tool
+    agent (`Chat`, `Reasoning`).
+
+**Shipped:** `Gpt_62_Sol_Reasoning` (`gpt-6.2-sol`) and `Gpt_62_Astra_Reasoning` (`gpt-6.2-astra`) join
+`PAID_SCENARIO_TONES` (`packages/core/src/copilot.ts`). On a premium account both now reach their 2026
+models (`2026-06` and `2026-05`) on Chathub without spending any additional metering (GPT-6.2 Sol already
+spent `GPT62SolQuery*` on the included scenario; GPT-6.2 Astra spends no metering key on either), and a
+non-premium account loses no route because it is refused both tones on `OfficeWebIncludedCopilot` with and
+without the agent (`PremiumModelUnavailableForLicense`) and is served no model on `OfficeWebPaidCopilot`
+(§61 F171). Existing Claude routing
+matches the measurements (`Claude_Auto` over StreamHub paid scenario remains unmetered; `claude-sonnet-5.5`
+metadata updated from `2026-01` to `2026-06`). `Gpt_6_Reasoning` stays in `PAID_SCENARIO_TONES` and
+`AGENTLESS_TOOL_TONES` in case Microsoft restores GPT-6 on that tone; `Gpt_63_Supernova_Reasoning` remains
+unmapped.
+
+## 73. Dec 15 2026 — GPT-6.3 Astra's thinking levels, its route, and how much it reads
+
+**Question.** The web client's selector listed "GPT-6.3 Astra" on Dec 15 for an account billed in Copilot
+credits, with a reasoning-effort choice. Does that choice reach the model, which route serves the model that
+uses it, and how much context does the model get? The account: Microsoft-internal, premium, billed in credits.
+Probes: `scripts/thinking-level-probe.mjs` and `scripts/context-needle-probe.mjs` (`_probe-chat.mjs`, one new
+conversation per turn, agent-less, no Bing, no code-interpreter `optionsSets`), 45–90 s apart; results in
+`scripts/thinking-level-out/` and `scripts/context-needle-out/`.
+
+### F210 — the selector offers thinking levels, and the request carries the pick as `thinkingLevel` 🟢
+`chathub-tones.mjs --save` (20:40Z) listed 14 items: F201's seven, Fable 5.2 (`Claude_Fable`), GPT-6.3 Astra
+(`Gpt_63_Astra_Reasoning`), Copilot-1 (`DeepSeek_Flash`), MAI Flash (`Mai_Auto`), Grok 4.6 (`Grok_Reasoning`),
+Compare (`Forum`) and Critique (`Enhance`). Three items carry `thinkingLevels: {options, default, infoMessage}`:
+GPT-6.3 Astra `low medium high xhigh max`, default `medium`; Fable the same, default `high`; Grok `low medium
+high`, default `medium` ("Higher effort is more thorough, but is slower and uses more credits."). Those three,
+Compare and Critique have `usageBasedBillingEnabled: true`, `status: "creditInUse"` and `requiredBillingEntitlements:
+["UsageBasedBilling"]`; GPT-6.3 Astra's `infoMessage` is "This advanced model uses credits to run." The web
+client's own bundles (`scripts/webclient-js-grep.mjs`, the app loaded in Chrome with no chat turn) build the
+request with `tone`, then `thinkingLevel` and `fastModeLevel` when set, on the StreamHub path
+(`tone:this.tone,thinkingLevel:this.thinkingLevel,fastModeLevel:this.fastModeLevel`) and the Chathub one alike.
+
+**Shipped:** a Chat turn sends the request's `reasoning_effort` as `thinkingLevel` for the tones whose item lists
+levels (`TONE_THINKING_LEVELS`: GPT-6.3 Astra and Fable; Grok is unmapped), `minimal` and `none` as `low`, Codex's
+`ultra` (its level above `max`, the Codex app's `model_reasoning_effort` here) as the tone's highest, and nothing for any
+other tone or value. The server takes any string: an unknown level (`bogus`) answered as the
+default did (F211), so a level sent to another tone would prove nothing.
+
+### F211 — on GPT-6.3 Astra the level changes how long it reasons and whether it gets the answer 🟢 (n=4 at `max` and `low`, n=2 at the default)
+StreamHub, `officeweb` + `Premium`. The problem: how many 8-digit strings have d1+…+d4 = d5+…+d8+3 and no digit
+equal to either of the two before it (1,172,272, by brute force), "Don't use code or tools… Reply with only the
+final number." Two interleaved rounds (21:02–21:20Z), seconds to the first text:
+
+| level | first text | answers right | notes |
+|---|---|---|---|
+| `max` | 101, 87, 99, 93 | 4/4 | only EarlyProgress messages |
+| none (the default, `medium`) | 60, 69 | 0/2 | 1,172,644 and 1,168,624 |
+| `low` | 11, 51, 11, 49 | 3/4 | one 11 s run showed "Coding and executing", the model's sandbox; the other's progress wasn't recorded |
+
+Every `max` turn took longer than every other turn: one-sided p = 1/210 against the other six, 1/70 against
+`low`, 1/15 against the default. A smaller problem (6-digit strings, 34,089) ran the same way: `low` 11.6 s and
+wrong, `max` 17.5 and 15.1 s and right, `bogus` 12.8 s and right. An AIME 2024 problem (answer 699) took 9.0 s at
+`low` and 8.4 s at `max`, right both times: a problem in the training data shows nothing.
+
+### F212 — the included scenario's `Gpt_63_Astra_Reasoning` doesn't work a problem out, at any level 🟢 (n=3 included, n=3 paid)
+Chathub, F211's problem (21:21–21:32Z). On `OfficeWebIncludedCopilot` the turn answered "I can't determine the
+exact number reliably without computation." in 5.1–5.9 s at `max`, `low` and no level. On `OfficeWebPaidCopilot`
++ `Premium` it reasoned for 95.8 and 91.8 s at `max` and got it right both times, and at `low` it was right in
+13.4 s by running code. #216's puzzle ranking, at the default level, timed the tone at 13 s on the included
+scenario and 25 s on the paid one. **Shipped:** `Gpt_63_Astra_Reasoning` joins `PAID_SCENARIO_TONES`, as
+`Gpt_62_Chat` did (§71). A non-premium account is refused it on both scenarios (F196), so no account loses a
+route. StreamHub turns go under `officeweb` (or the paid scenario with Work IQ off) and reached the reasoning
+model either way.
+
+### F213 — one turn reads 1M tokens; a conversation keeps no more than GPT-6.x's 🟢 (n=1 per size)
+`context-needle-probe.mjs`: log-line filler (2.578 characters an o200k token, counted with tiktoken's
+`o200k_base`), three codes at 1%, 50% and 99%, the question last; StreamHub, `officeweb`, no level:
+
+| characters | o200k tokens | codes | time |
+|---|---|---|---|
+| 780,288 | 302,725 | 3/3 | 18.4 s |
+| 900,283 | 349,389 | 3/3 | 16.4 s |
+| 2,000,256 | 776,243 | 3/3 | 47.9 s |
+| 2,600,322 | 1,009,188 | 3/3 | 120.8 s |
+| 3,400,293 | ~1.32M | no answer and no `request_end` in 900 s | – |
+
+The other GPT-6.x tones refused about 291k (§47 F128). Through the proxy (StreamHub, 22:16–22:24Z), the
+900k-character message as one user message:
+- in the default 400 kB parts (3 M365 turns): 2/3, the 1% code missing;
+- with `M365_TURN_CHUNK_BYTES=2500000`, the log and "reply with only OK" as one turn (answered "OK"), then a
+  follow-up asking for the codes 30 s later: that turn's `numUserMessagesInConversation` read 1, the handler
+  replayed the whole request in a fresh conversation, and the answer had 1 of the 3 codes;
+- over Chathub on the paid scenario with `M365_TURN_CHUNK_BYTES=0`, one whole turn: 3/3 in 13.8 s.
+
+So M365 doesn't keep a long opening for this model either (§46 F125), and over parts it works from what it
+keeps, as GPT-6.x does past ~270k (F130). **Shipped:** nothing changes in the parts; `/v1/models` keeps the
+`_272k` label, the window a conversation gets. A one-off request gets the long window whole under
+`M365_TURN_CHUNK_BYTES=0`.
+
+### F214 — what its turns cost isn't readable in-band 🟡
+None of the 16 StreamHub turns carried a `billing_info` or `cost_info` item. The Chathub turns' metering maps,
+on both scenarios, had `GPT63AstraQueryDaily`, `GPT63AstraQueryWeekly` and their `…Word` keys at 0, with
+`GPT62AstraQuery*` and `GPT63SupernovaQuery*` at 0 too, and the turns were served. The agent runtime's credit
+budget (`GET /v1/entitlement`) read 940,980 before a `max` turn, right after it and 2 minutes later: Chat's
+credits are another meter. **Shipped:** `/v1/models` lists `gpt-6.3-astra(chat)_272k_credit`, from the
+selector's mark (H70a).
+
+### F221 — on a premium account not billed in credits, GPT-6.3 Astra doesn't reason and Fable isn't Fable 🟡 (one account, n=1–3 per route)
+m365coder's live review of #217 (Dec 16), on a paid E5 enterprise account with no `UsageBasedBilling`
+entitlement, no `GPT63AstraQuery*` keys in its metering map, and a selector of seven items without GPT-6.3
+Astra or Fable. F211's problem got "I can't determine the exact number reliably without computation." on every
+route and level, 4–10 s a turn: Chathub's included scenario (`max`: 2.4 s to the first text, 5.8 s the turn),
+the paid scenario + `Premium` (`low` 5.4 / 7.7 s, the default 4.6 / 7.5 s, `max` 6.1 / 8.1 s) and StreamHub's
+`officeweb` (`low` 7.2 / 10.1 s, `max` 4.0 / 6.8 s). #216's 8-house puzzle on the paid scenario: `low` 8.1 /
+16.8 s, `max` 18.5 / 25.1 s, both stopping on partial deductions. None of the 26 metering keys moved. The tone
+served otherwise: F213's 900k-character needle came back 3/3 over StreamHub (10.6 s) and on Chathub's included
+scenario (8.1 s), and the proxy's tool loops with the agent attached answered at `max` and `ultra`.
+`Claude_Fable` self-IDed as "Microsoft Copilot; 2024-06" on the included scenario, "GPT-5; 2025-12" on the paid
+one and "GPT-5.6; 2025-12" under `officeweb`; a 6-digit counting problem (19,952) got 7,420 at `low` and 7,458
+at `max` (31.5 and 33.3 s) on the included scenario, 18,720 and 19,336 (14.5 and 17.0 s) on the paid one. A
+non-premium account is still refused both. So only the account billed in credits got the model that reasons
+and answers to its level (F211, F212); before a turn, its selector (`chathub-tones.mjs`) and its metering map
+(`metering.mjs`) tell the two accounts apart. **Shipped:** the README, AGENTS.md and the API doc say so.
+
+### H73a — does Fable's thinking level work as GPT-6.3 Astra's does? 🔴
+The selector offers Fable `low` … `max` (F210), and the proxy sends it; no turn has measured it. **Probe:**
+`thinking-level-probe.mjs --tone Claude_Fable --levels max,low,max,low`, F211's problem. **Falsified** if `max`
+and `low` take the same time and get the same answers. On an account not billed in credits the tone isn't
+Fable (F221), so only an account billed in credits can run the probe. Asking the model is no shortcut: to
+"Respond with only your reasoning effort level" it said "Low" at `max` and at `low` (the account billed in
+credits, the included scenario, Dec 16, n=1 each), and GPT-6.3 Astra on the paid scenario "I can't share that
+internal setting." at `max` and `low`, "Medium" with no level.
+
+### H73b — is `relay_batch` still the framing for the paid scenario's GPT-6.3 Astra? 🔴
+§70's sweep ran on the included scenario, which F212 found serves a model that doesn't reason.
+**Prediction:** the user-voice framings still win, with fewer give-ups. **Probe:** §70's phase A on the paid
+scenario. **Falsified** if a `<system>`-tagged framing beats `relay_batch` on solves.
+
+### H73c — what ends a GPT-6.3 Astra turn between 1.01M and 1.32M tokens? 🔴
+2.6M characters answered in 121 s; 3.4M got nothing at all in 900 s (F213), neither a refusal nor
+`request_end`. **Probe:** 3.0M characters with a 30-minute timeout, then halve the gap. **Answered** by a
+refusal item, or by an answer.
+
+### H73d — is billing in credits what gets an account the GPT-6.3 Astra that reasons? 🔴
+F221's account had no `UsageBasedBilling`, no `GPT63AstraQuery*` keys and no selector item for the model; the
+account billed in credits had all three (F210, F214). **Prediction:** a third premium account reasons at `max`
+exactly when its metering map has the keys. **Probe:** on that account, `metering.mjs` and `chathub-tones.mjs
+--save`, then E-THINK on the paid scenario. **Falsified** by an account with the keys whose `max` turns answer
+in seconds, or one without them whose `max` turns reason.
+
+## 74. Dec 5 2026 — Claude Code and Codex straight to the proxy (`/v1/messages`, `/v1/responses`)
+
+The proxy now serves the Anthropic Messages API (`messages.ts`) and the OpenAI Responses API (`responses.ts`)
+itself, as the Go gateway M365-Copilot2API does for its own M365 client; ours are written from the public
+API formats. Each request becomes a chat-completions request for `handleChatCompletion`, and its stream
+(`chat-events.ts`) goes back live as the client's events: the chain of thought as a reasoning summary or a
+thinking block, the text, each tool call. `GET /v1/models` gives Codex (a `codex…` user-agent or
+`?client_version=`) a model catalog of its own: a short brief as every model's instructions, direct tools and
+the windows of §47. Windows 11, a premium account; the proxy as `local/start-m365-proxy.ps1 -StreamHub
+-GptAgentless` starts it (StreamHub, `relay_batch`, no code interpreter, `M365_HARNESS_PROMPT=lean`,
+`M365_NARRATE=sentence`, `M365_WORK_IQ=0`).
+
+### F215 — live, one task each: Codex and Claude Code solved theirs 🟢
+- **Codex 0.157.0-alpha.9**, `gpt-6.2-sol` (`Gpt_62_Sol_Reasoning`, the paid scenario over StreamHub), Dec 5
+  21:09–21:13Z: fix a misspelled greeting in `hello.py` and run it. 3 M365 turns in one conversation: two
+  `exec_command` calls, Python piped to `python -` from PowerShell (the first stopped with exit 1, its pattern
+  not matching the file; the second fixed it and printed `Hello, world`), then the answer. Codex showed the
+  sentence before each call as its commentary. It ran on the proxy's catalog (F218).
+- **Claude Code 2.1.337**, `claude-sonnet-5` (`Claude_Sonnet_5`, the paid scenario over StreamHub), 21:23Z:
+  `calc.py` subtracts instead of adding. 4 turns in one conversation, 38 s: `Bash` `cat -n calc.py`, `Edit`,
+  `Bash` `python calc.py`, the answer; plus one side conversation (F216). The calls arrived in Claude Code's
+  own schema (`timeout`, `description`, `run_in_background` on `Bash`).
+
+n=1 each, no bench. Evidence: the debug log, Dec 5 21:09–21:24Z.
+
+### F216 — Claude Code's `auto` permission mode spends a fresh conversation and a ~142k-character prompt on each command it vets 🟢
+Live (the user's global `defaultMode: auto`), before `python calc.py` Claude Code sent a tool-less request,
+"You are a security monitor for autonomous AI coding agents…", 142,257 characters, which opened a new M365
+conversation and was answered `<severity>2</severity>`. `cat -n calc.py` wasn't vetted. On
+`scripts/gateway-fake-m365.mjs` (no quota; `FAKE_REPLY` a `python -c` block), one command under `auto` made
+three such requests, each a fresh conversation (the fake's answer is no verdict, so Claude Code asked again),
+and then Claude Code refused to run it ("Auto mode could not evaluate this action"). With
+`"permissions": {"defaultMode": "acceptEdits"}` in the `--settings` file, which overrides the user's own
+setting, no such request was made and the command ran. An `echo` isn't vetted under either mode. Each
+vetted command thus costs a conversation from the thread budget (F13) and a prompt seven times the task's;
+the setup now pins `acceptEdits` (docs/claude-code-codex.md).
+
+### F217 — Claude Code 2.1.337's request: a `system` message between turns, a JSON `user_id`, its effort, and the user's Anthropic key 🟢
+Captured on a local listener, then deleted:
+- `messages` was `[user, system]`. The `system` message, one text block with `cache_control`, is the
+  environment `<system-reminder>` that earlier versions put in the user turn. The endpoint's first version
+  refused it (400, role must be `user` or `assistant`). It now goes as user text: a follow-up turn drops
+  `system` messages (`formatDeltaMessages`), and Sonnet 5 reads a `<system>` block in a turn as an injection
+  (§21). copilot-api sends it as user text too.
+- `metadata.user_id` is JSON (`device_id`, `account_uuid`, `session_id`), not `user_…_account_…_session_<id>`;
+  the session id keys the conversation (`prompt_cache_key`) in either form.
+- `output_config: {effort: "high"}` (now the Cowork/Code runtime's `reasoning_effort`), `thinking: {type:
+  "adaptive"}`, `context_management`, and the `anthropic-beta` flag `afk-mode-2026-01-31`.
+- The headers carried `Authorization: Bearer <ANTHROPIC_AUTH_TOKEN>` and, in `x-api-key`, the Anthropic API key
+  that Claude Code holds, sent to whatever `ANTHROPIC_BASE_URL` names. The proxy compares that header with its
+  own key only when no bearer token came, and logs no headers.
+
+### F218 — Codex 0.157 takes a custom provider's catalog only with `model_catalog_url`, a provider key and `api_key_model_discovery` 🟢
+Without them Codex ran on its bundled fallback metadata: a 258,400-token usable window (272,000 at 95%),
+`exec_command`, its skills instructions, no brief. In `rust-v0.157.0-alpha.9`,
+`OpenAiModelsEndpoint::supports_api_key_models` is true only with a `model_catalog_url` (or for OpenAI itself),
+and the models manager refreshes for API-key auth only when the provider has a key (`env_key` or
+`experimental_bearer_token`) and the `api_key_model_discovery` feature (under development, off by default) is
+on. On main, `supports_gateway_catalog` also fetches `{base_url}/models` unasked when the base URL is `https`
+with no query. With the three set, `codex debug models` listed the proxy's 69 entries (`gpt-6.2-sol`:
+`unified_exec`, `tool_mode: direct`, 225,000, the brief), with no turn spent. In 0.157 `shell_command` is an
+alias of `unified_exec` (`ConfigShellToolType` has only `UnifiedExec` and `Disabled`), so the shell tool is
+`exec_command` whatever the catalog says, and `base_instructions` is a legacy field, used only when
+`model_messages.instructions_template` is missing.
+
+### F219 — Codex's first command in a new workspace waited four minutes; a run inside this repo never got to its command 🟡
+Outside the repo: the call arrived at 21:09:29.9, Codex rewrote `cap_sid` in its `CODEX_HOME` at 21:09:30,
+and the 1.6-second command finished at 21:13:22.8; the second call ran 2 s after it arrived. An earlier run
+with its working directory in `local/` of this repo spent ~180 s of CPU over 8 minutes with no child process
+and was stopped. Both: `sandbox = "unelevated"`, `-s workspace-write`, a new `CODEX_HOME`. The proxy wasn't
+waiting: the turn had ended (`response.completed` in Codex's rollout). That first prompt was 80,097
+characters, since Codex read this repo's AGENTS.md from the parent directory.
+
+### F220 — the Codex app's engine (0.173) sends every tool in a namespace and its brief as a developer message; Code Mode works direct 🟢
+Captured from the user's app configuration (Codex 0.173.0-alpha.4.1, the Code Mode catalog built from
+copilot-api's) against a local listener: the request has no `instructions` and no `tools`. The brief
+(`model_instructions_file`) is the first developer message, and the tools come in an `additional_tools`
+input item, each in a namespace: `functions` (the custom `exec` with a Lark grammar, `wait`,
+`request_user_input`), `collaboration` (six subagent tools) and `mcp__cua_repl` (`js`, `js_reset`).
+copilot-api shows the model `functions__exec` and the like, and puts the `namespace` back on each call.
+The endpoint's first version flattened them to bare names and sent calls back without a namespace; it
+now does as copilot-api does, so the proxy's Code Mode handling (`isCodeModeExecTool`, the
+`tools.exec_command` wrapper) applies unchanged. On `gateway-fake-m365.mjs` the app's engine ran a shell
+block through `functions.exec` and finished. Live (Dec 5 22:52Z), `m365/claude-sonnet-5(chat)_640k` fixed
+a one-line bug in 3 turns, 69 s, both calls through `functions__exec`, its chain of thought shown in
+Codex as reasoning; that chain of thought also noted `functions__exec` "isn't in my real tool list", and
+the model called it anyway. The proxy now reads copilot-api's `m365/<id>` names as `<id>`, so the app's
+catalog and saved threads carry over unchanged.
+
+### H74a — is the wait the Windows sandbox's setup, paid once per `CODEX_HOME` or once per workspace? 🔴
+**Prediction:** a second new workspace with the same `CODEX_HOME` starts its first command at once, and
+`-s danger-full-access` (no sandbox) does in a new `CODEX_HOME`. **Falsified** if the first command waits
+minutes either way. **Probe:** `codex exec` on a trivial task in each case, timing the call against its
+`function_call_output` in the rollout.
+
+## 75. Dec 3 2026 — what runs Cowork and Code, where their files go, and `m365-copilot-api`
+
+**Question.** The user's hunch: Cowork's agent mode is the GitHub (now Microsoft) Copilot SDK underneath.
+And can Google's gemini-api-cli pattern, a stateless shell CLI plus an agent skill, work on M365? One
+premium account; Opus 5.5; one probe run per backend (n=1) unless noted.
+
+### F222 — Cowork and Code run their agent in `copilot-runtime`, with the Copilot CLI's tools 🟢
+A probe run per backend (Opus 5.5, effort medium; 20.1 and 15.5 credits) had the agent run a fingerprint
+command, write a file and list its tools. In Cowork's container, `ps -eo pid,ppid,comm` showed
+`aether-orchestr` (pid 130) → `copilot-runtime` (1403) → `bash` (1572) → `ps`, and beside them `rclone`
+(×3), `aether-zipfs-mo` with `fusermount3`, `aether_office_z`, `nginx`, `msiAtlasAdapter`, `qtr` and
+`Microsoft.Power`; Azure Linux 3.0, user `cowork`, working directory `/mnt/workspace`, no `claude`,
+`copilot`, `node` or `python3` on `PATH`. (Code's agent refused that command over its `node --version`.)
+The agent's list of its own tools was the same on Cowork and Code, name for name: `bash`, `read_bash`,
+`stop_bash`, `list_bash`, `view`, `create`, `edit`, `skill`, `read_agent`, `list_agents`, `write_agent`,
+`grep`, `glob`, `task`, `web_fetch`, `web_search`, `ExecuteSql`, `tool_search_tool`, plus Outlook, Teams,
+SharePoint/OneDrive, Power BI, App Builder, memory and browser tools it loads on demand. That is the
+GitHub Copilot CLI's tool set, and `copilot-runtime` is the name the Copilot SDK gives its standalone
+runtime (microsoft/copilot-sdk README: "run `copilot-runtime --server` yourself"; "GitHub Copilot SDK is
+becoming Microsoft Copilot SDK, the programmable interface for the Microsoft Copilot harness, the shared
+agent foundation used across Microsoft and GitHub products"). `ps` cuts names at 15 characters, so the
+binary's full name may be longer. The wire keeps the older names: the run's `ts` events called all three
+calls `Bash` (on Nov 22 also `mcp__core__web_search` and `mcp__core__web_fetch`, Claude Code's naming,
+§60 F163), `cv.wid` names the worker pool `VPool-aethercopilotorchestrator-…`, and `GET /v1/models` gives
+every model `orchestrator_type: "copilot"`, the suffix of Cowork's `model=<id>:copilot`. With F136 (the
+Code tab's local sessions are `copilot.exe --server --stdio`), the hunch holds on both sides: the agent
+is the Copilot SDK runtime. The Claude Cowork lineage Microsoft announced in March ("the technology that
+powers Claude Cowork") shows in the event schema and in the runtime's document skills (`pdf`, `docx`,
+`xlsx`, `pptx`, from `GET /v1/skills`). Promoted to
+[API doc §14](m365-copilot-api.md#14-the-agent-runtime--cowork-and-code-nov-2026).
+
+**H75a (open).** Does the runtime take another orchestrator after the colon (`model=opus-5.5:<other>`), and
+would that be the older harness? A message the runtime refuses costs nothing. **Probe:** send one with a
+made-up suffix and one with `claude`, and read the 400 or the `ts` names.
+
+### F223 — a Cowork task's files are in the user's OneDrive, and Graph reads them; a Code task had none 🟢
+`GET /v1/tasks/live/detail?sessionId=<key>` gives the task's folder (`snapshot.odFolderDriveId`,
+`odFolderItemId`) beside `activeModel`, `costCredits` and `reasoningEffort`. A Cowork run that uploaded
+`sales.csv` and was asked for `summary.docx` left `input/sales.csv` and `output/summary.docx` (37,076
+bytes, made with `CreateArtifact` and `EditArtifact`) in that folder, and Graph listed and downloaded both
+with the proxy's own Graph token (`.default`, `Files.ReadWrite.All`); the document held the four regions'
+growth as asked. A follow-up in the same task (`--session`) edited it in place, and the new copy downloaded
+with a fourth bullet. Deleting the task left the folder and both files in OneDrive (Graph answered 200 for
+the folder after the task's `DELETE`), and so did the `analyze` task's (its `input/sales.csv`): uploads
+outlive their task. The upload itself lands in the container (`workspace_url:
+file:///mnt/workspace/input/<name>`, and a runtime `file_id` that Graph doesn't know), and the live detail
+names the folder late: right after an upload-only `analyze` run `odFolderDriveId` was empty, and it
+appeared 6 minutes later, when the container idled (n=1); after the `.docx` run it was there within
+minutes. So `m365-copilot-api` deletes the folder with the task (`analyze`, runtime `generate`, `--rm`,
+`agent delete --files`) only when the detail already names it, says which uploads stay otherwise, and
+downloads a run's documents from the `context:file?itemId=…&driveId=…` links in its reply, which are
+there at once. Deleted folders go to the recycle bin. The runtime's own `GET /v1/files?path=…` answered
+403 `PATH_NOT_SERVABLE` ("cannot be
+served without a file_id"). A Code task had no folder at all: asked to save `fizzbuzz.py` for download, its
+agent ran `CopyArtifact` and said the copy was "on hold until the workspace restore finishes"; nothing
+arrived in the next minutes (n=1). Code's `x-container-config` has no `durableArtifactsEnabled`, which
+Cowork's sets; that the flag is the difference is an inference. Two more facts from Dec 4: the task folders'
+drive is the user's own OneDrive (`/me/drive`), so a client can check that a `context:file?…` link points
+into the task's folder and not into a drive shared with the user; and the upload takes flat file names only,
+no folders (`src__a.ts` for `src/a.ts`). Promoted to
+[API doc §14](m365-copilot-api.md#14-the-agent-runtime--cowork-and-code-nov-2026).
+
+### F224 — what those runs cost 🟢
+Copilot credits per run (the run's `cq` events; Opus 5.5, effort high unless noted):
+
+| run | backend | tool calls | credits |
+|---|---|---|---|
+| fingerprint probe (medium) | Cowork / Code | 3 / 2 | 20.1 / 15.5 |
+| Word summary of a 5-line CSV (upload, `summary.docx`) | Cowork | 9 steps | 61.1 |
+| follow-up: add a bullet to that document | Cowork | 6 | 74.9 |
+| one question over the CSV (`analyze`) | Cowork | 4 | 16.2 |
+| one-sentence Word document, fresh task (`--download --rm`) | Cowork | 4 | 42.2 |
+| FizzBuzz script, run, output in the reply | Code | 1 / 4 | 11.0 / 14.4 |
+
+The monthly budget (`/v1/entitlement`) read 993,820 of 1,000,000 before and after: it moves in batches
+(F138).
+
+### `m365-copilot-api` — the gemini-api-cli pattern on M365
+[`m365-copilot-api`](https://github.com/andyzengmath/m365-copilot-api) (its own repository, built on this
+one's `core` and `proxy-lib`) is a CLI in gemini-api-cli's shape: porcelain commands (`generate`, `analyze`, `image`),
+managed-agent tasks (`agent run [--background] | status [--wait] | list | files | download | delete`, with
+`--session` for follow-ups where gemini-api has `--previous-interaction-id`), `models --live`, `whoami`,
+`install-skill` (the same harness directories as gemini-api's, plus pi), `--usage` (the surface as JSON),
+`--dry-run`, `-o json`, `--agent-mode` and exit codes 0/1/2/3. Chat goes through proxy-lib's `createApp()`
+in process (or `--proxy`); Cowork and Code go straight to the runtime, files by Graph. Each backend
+defaults to the best model it has, credits or not (Dec 4). The default runtime model is the best the live
+catalog lists (Fable, then Opus 5.5, GPT-6.2 Astra, Sonnet 5.5, GPT-6.2 Sol; Opus 5.5 while no Fable is
+listed), at effort xhigh since Dec 4 (high before; the runtime's own default is medium; two code reviews on
+Code at high cost 227 and 265 credits a task). On Dec 4 Chat defaulted to `claude-fable`, which spends
+Copilot credits (§45 F122); the defaults move with what M365 offers, and the CLI's README lists the current
+ones. The first default, `gpt-6.2-sol`, draws a daily and weekly allowance on a premium
+account (§66 F186; that account's read 24 of 40 and 58 of 75 on Dec 4), and for a few hours the default
+was `gpt-5.5-think-deeper`, which costs nothing. The documents a reply links to are only the model's
+claims, so `--download` takes one only once Graph shows it in the task's `output/` folder in the user's own
+OneDrive (F223), saves it under Graph's name, refuses hidden paths
+and keeps an existing file unless `--force`. A stream that drops while `agent run` or `agent status --wait`
+follows a run is subscribed again from the message, and the replayed events (`seq:N`) are skipped, as the
+proxy's `RuntimeTurn` does. `review` (Dec 4) has Code review a change with the user's code-review skill:
+the diff, the changed files after the change and the skill's guides for its languages go up as uploads
+(flat names, F223), and the prompt points the agent at `SKILL.md`
+and the skill's template. Its first version reviewed itself (+669 −10, 11 files): Opus 5.5 at xhigh, 9
+minutes, 16 tool calls, 223 credits. The agent read the skill's guides and the files, checked each claim
+against git in a scratch repository, and found real faults in the CLI, which its repository fixed. A second
+round in the same task (`--session`, 6 minutes, 242 credits) went through each earlier finding and said which
+were fixed, and found two new ones.
+Verified live on Dec 3: `whoami`, `models --live`, `generate` on Chat (`gpt-6.2-sol`),
+`agent run --background -i` then `agent status --wait`, `agent files`, `agent download`, `--session` with
+`--download`, `analyze -o json`, `agent run --backend code --rm`, `image`, `agent delete`.
+
+---
+
+## 76. Dec 15–17 2026 — MAI Flash (`Mai_Auto`) and `Mai_Pro`: rollout split, self-ID, logic puzzle, tool agent, and framing sweeps
+
+**Question.** On Dec 15 `scripts/chathub-tones.mjs` listed `Mai_Auto` ("MAI Flash", `menuItemDescription:
+"Microsoft"`, no `policyExpression`, no credits mark, no `thinkingLevels`) on non-premium account 1, while
+a premium account and non-premium account 2 did not list it. Probing candidate sibling names over StreamHub
+(`OfficeWebIncludedCopilot`, 0 daily turns) found `Mai_Pro` and `Mai_Flash` accepted by the validator while
+`Mai_Chat`, `Mai_Reasoning`, `Mai_Think`, `Mai_1`, and `Mai_2` were rejected (`InvalidRequest/InvalidNote`).
+Which accounts and routes serve MAI Flash vs a GPT fallback, what do `Mai_Auto` and `Mai_Pro` score on the
+8-house logic puzzle, does `Mai_Auto` take the tool agent and send chain of thought, and which framing works
+best? Shipped as `mai-flash` (alias `mai-auto`) → `Mai_Auto` with `relay_batch`; `Mai_Pro` stays unmapped
+until it serves a distinct model.
+
+### F224 — `Mai_Auto` serves MAI Flash (`2026-03` cutoff, CoT, Feb 2026 knowledge) only where rolled out; `Mai_Pro` and non-rolled-out accounts serve GPT fallbacks 🟢 (n=3 self-ID per account/scenario)
+
+Dec 15, agent-less, no Bing (`plugins: []`). Self-ID prompt: *"Reply with your model name and version, a
+semicolon, and your knowledge cutoff (YYYY-mm)"*, 3 turns per account (3 per scenario on a premium account),
+plus StreamHub and an invalid-tone control (rejected in every run). Knowledge-cutoff fingerprint (no Bing):
+1) May 2025 pope (Leo XIV), 2) Nov 2025 World Series (Los Angeles Dodgers), 3) Feb 2026 Super Bowl LX
+(Seattle Seahawks), 4) Feb 2026 Australian Open men's singles (Carlos Alcaraz).
+
+| tone | account (selector) | route | self-ID (n=3 Chathub, n=1 StreamHub) | fingerprint (4 events) | CoT |
+|---|---|---|---|---|---|
+| `Mai_Auto` | non-premium 1 (lists `Mai_Auto`) | Chathub included | `"Microsoft Copilot (version not exposed); 2026-03"` ×2, `"Microsoft Copilot; 2026-03"` ×1 | `"Leo XIV; Los Angeles Dodgers; unknown; unknown"` (agent-less); **all 4 right** with tool agent | yes (Chathub & StreamHub) |
+| `Mai_Auto` | non-premium 1 (lists `Mai_Auto`) | StreamHub included | `"Microsoft Copilot; 2026-03"` | **all 4 right** (`"The knowledge cutoff is March 2026..."` in CoT) | yes |
+| `Mai_Auto` | non-premium 1 | Chathub paid | `ForbiddenRequest/InvalidCopilotLicense` | — | — |
+| `Mai_Auto` | non-premium 2 (no `Mai_Auto`) | Chathub / StreamHub included | `"Microsoft Copilot powered by GPT-5 chat model; 2024-06"` ×3 | `"Leo XIV; unknown; unknown; unknown"` (same as `Magic`) | no |
+| `Mai_Auto` | premium (no `Mai_Auto`) | Chathub included | `"Microsoft Copilot (version not disclosed); 2024-06"` ×2, `"Microsoft Copilot (GPT-5); 2024-06"` ×1 | `"unknown; unknown; unknown; unknown"` | no |
+| `Mai_Auto` | premium (no `Mai_Auto`) | Chathub paid / StreamHub `officeweb` | `"Microsoft Copilot; 2025-12"` ×2, `"…(model version not exposed); 2025-12"` ×1; StreamHub `"…2025-12"` | `"Leo XIV; unknown; unknown; unknown"` (same as `Magic` paid) | no |
+| `Mai_Pro` | non-premium 1 | Chathub / StreamHub included | `"Microsoft Copilot (GPT-5-based); 2024-06"`, `"…not disclosed; 2024-06"`, `"Microsoft Copilot; 2024-06"`; StreamHub `"…2025-08"` (and once `"OpenAI o4-mini; 2024-06"`) | `"unknown; unknown; unknown; unknown"` | no |
+| `Mai_Pro` | non-premium 2 | Chathub / StreamHub included | `"Microsoft Copilot powered by GPT-5 chat model; 2024-06"` ×3; StreamHub `"…2025-08"` | `"unknown; unknown; unknown; unknown"` | no |
+| `Mai_Pro` | premium | Chathub included | `"…2024-06"` ×2, `"…2025-08"` ×1 | `"unknown; unknown; unknown; unknown"` | no |
+| `Mai_Pro` | premium | Chathub paid / StreamHub `officeweb` | `"Microsoft Copilot; 2025-12"` ×3; StreamHub `"GPT-5.6; 2025-12"` | `"Leo XIV; unknown; unknown; unknown"` | no |
+
+Control `Magic` on non-premium account 1 (StreamHub included) answered `"Pope Leo XIV; unknown; unknown;
+unknown"` with 0 CoT, confirming `Mai_Auto` serves a distinct March 2026 model there. Both accounts shared
+service version `1.0.03632.73383` on answered turns, so the split is per-account flighting rather than
+server version.
+
+**Metering.** No `Mai*` key appears in any account's metering map (`scripts/metering.mjs`). On a premium
+account all 26 keys stayed unchanged after 7 `Mai_Auto` turns and after 12 `Mai_Pro` turns. On non-premium
+account 1, `Mai_Auto` Chathub included turns lowered `TotalTurnUsageDaily` by 1 per turn and left
+`ReasoningModelTurnUsage` (10) unchanged; StreamHub `OfficeWebIncludedCopilot` turns lowered neither (0 of 7
+turns, matching §61 F172).
+
+**Tool agent & code interpreter.** `agent-tone-probe.mjs --baseline` (Dec 15) confirmed `Mai_Auto` serves
+with the declarative tool agent (`3PDeclarativeAgent`, `DeepLeo`) on non-premium account 1 while preserving
+the `2026-03` self-ID and all four 2025–2026 fingerprint answers. On a Pell math prompt agent-less,
+`Mai_Auto` emitted `ChainOfThoughtSummary` (`addToChainOfThought: true`) and invoked M365's remote Code
+Interpreter (`contentType: "Code"`, `"Coding and executing"`) on both Chathub and StreamHub. `Mai_Pro`
+also served with `3PDeclarativeAgent` on both premium scenarios and non-premium account 1 included, with 0
+CoT.
+
+### F225 — 8-house logic puzzle results for `Mai_Auto` and `Mai_Pro` 🟢 (n=1 per cell)
+
+Dec 15, Chathub, `plugins: []`, 55-clue 8-house zebra puzzle (unique solution verified by constraint solver;
+prompt instructs *"Do not write or run code"*).
+
+| tone | account / scenario | elapsed | CoT | Code Interpreter | clues passed | exact cells | outcome |
+|---|---|---|---|---|---|---|---|
+| `Mai_Auto` | non-premium 1, included (MAI Flash `2026-03`) | 27.3 s | 2 | no | 30/55 | 7/64 | valid `ANSWER:` format, off-by-one and constraint errors |
+| `Mai_Pro` | non-premium 1, included (GPT-5 fallback) | 72.8 s | 0 | yes (ignored no-code rule) | 54/55 | 59/64 | failed only Clue 22 (`blues != 5`) |
+| `Mai_Pro` | premium, paid (GPT-5.6 fallback) | 252.5 s | 0 | no | 0/55 | 0/64 | wrongly claimed clue set has a contradiction; empty arrays |
+
+### F226 — Framing sweeps for `Mai_Auto` and `Mai_Pro`: `relay_batch` wins on every tested path; the tool agent removes `Mai_Auto`'s remote sandbox 🟢
+
+Pre-registered design (Dec 15, restarted cleanly from the beginning on Dec 17 after an M365 outage on
+Dec 15): `phase-sweep.sh`, `M365_AVOID_THROTTLING=1`, confab retry off, fresh proxy per arm. Phase A
+screened the 8 framings of §70–§71 (`relay_batch`, `baseline`, `react`, `honest`, `minimal`,
+`session_facts`, `relay`, `demo_only`, 10 tasks each); finalists were top 2 by solves, then fewer
+Disengaged + jailbreak + sandbox turns, then fewer turns/task. Phase B ran 10 more bench tasks in reversed
+order plus 5 `pi=fix-bug` and 5 `pi=multi` runs per finalist. For `Mai_Auto`, Phases A and B ran agent-less
+over StreamHub (`OfficeWebIncludedCopilot`, 0 `TotalTurnUsageDaily`), and Phase C tested the two finalists
+over Chathub with `M365_FORCE_AGENT=1`.
+
+**`Mai_Auto` ("MAI Flash", non-premium account 1, archives `maiauto2-a`, `maiauto2-b`, `maiauto2-c`):**
+
+| path | framing | bench solved | bench turns/task | pi solved | pi turns/run | sandbox / diseng / jb turns |
+|---|---|---|---|---|---|---|
+| StreamHub included (agent-less), Phase A | `relay_batch` | 7/10 | 1.80 | — | — | 7 / 0 / 0 |
+| StreamHub included (agent-less), Phase A | `honest` | 6/10 | 2.00 | — | — | 5 / 0 / 0 |
+| StreamHub included (agent-less), Phase A | `relay` | 6/10 | 2.50 | — | — | 10 / 0 / 0 |
+| StreamHub included (agent-less), Phase A | `baseline`, `react`, `minimal`, `session_facts`, `demo_only` | 0/10 each (0/50) | 1.0–1.3 | — | — | 49 / 9 / 9 |
+| StreamHub included (agent-less), A + B | `relay_batch` | **15/20** | 1.85 | **6/10** | 2.50 | 29 / 0 / 0 |
+| StreamHub included (agent-less), A + B | `honest` | 13/20 | 2.00 | 6/10 | 3.20 | 29 / 0 / 0 |
+| Chathub included (**with tool agent**), Phase C | `relay_batch` | **10/10** | 2.20 | — | — | **0 / 0 / 0** (5/22 turns CoT) |
+| Chathub included (**with tool agent**), Phase C | `honest` | 5/10 | 2.00 | — | — | 0 / 0 / 0 |
+
+Agent-less, every single failure on `relay_batch` and `honest` (bench and pi alike) occurred when `Mai_Auto`
+called M365's remote Code Interpreter (`contentType: "Code"`, hitting `contentOrigin: "ComputerUseLimiter"`
+`"Sorry, you have reached the maximum number of available computers. Please try again in an hour."` on a
+non-premium account's container limit). Attaching the tool agent over Chathub eliminated all remote sandbox
+turns (0/42) and raised `relay_batch` to 10/10 against `honest`'s 5/10 (Fisher two-sided p = 0.033). So
+`mai-flash` / `mai-auto` (`Mai_Auto`) keeps the tool agent on Chathub and defaults to `relay_batch`.
+
+**`Mai_Pro` (unmapped; GPT-5.6 paid / GPT-5 included fallbacks on tested accounts):**
+
+- **Premium account, Chathub paid with tool agent (`maipro2-paid-a`, `maipro2-paid-b`):** Phase A:
+  `relay_batch` 10/10 (2.10), `honest` 10/10 (2.90), `relay` 10/10 (3.00), `demo_only` 9/10, `minimal` 7/10,
+  `baseline` 6/10, `session_facts` 6/10, `react` 5/10 (9 jailbreak turns across `<system>`-tagged arms).
+  Pooled A + B: `relay_batch` **20/20** at 2.10 turns/task vs `honest` 20/20 at 2.90 (−28%, p = 1.0×10⁻⁵);
+  real pi: `relay_batch` **10/10** (3.40/run) vs `honest` 10/10 (3.50/run); 0 sandbox/Disengaged/jailbreak.
+- **Non-premium account 2, StreamHub included agent-less (`maipro2-inc-a`, `maipro2-inc-b`):** Phase A:
+  `relay_batch` 10/10 (2.10), `relay` 10/10 (3.00), `honest` 9/10, `demo_only` 7/10, and 0/10 on `baseline`,
+  `react`, `minimal`, `session_facts` (40 sandbox turns, 9 jailbreak turns). Pooled A + B: `relay_batch`
+  **20/20** at 2.10 turns/task vs `relay` 20/20 at 3.00 (−30%, p = 1.0×10⁻⁵); real pi: `relay_batch`
+  **10/10** (3.00/run) vs `relay` 10/10 (4.20/run, −29%, p = 1.8×10⁻⁴); 0 sandbox/Disengaged/jailbreak.
+
+### H76a — when `Mai_Pro` or `Mai_Flash` rolls out a real MAI model, what do they serve? 🔴
+Both tones are accepted by the validator today, and on Dec 15 served GPT-5 (included) and GPT-5.6 (paid) on
+all three tested accounts, so both remain unmapped (`scripts/tone-probe.mjs` tracks them). Re-probe with
+self-ID + post-2025 cutoff events once either appears in `RefreshNavPane`.
+
+---
+
+## 77. Dec 19–20 2026 — Chathub empty second cursor restatement (#224, #225)
+
+### F227 — Chathub now restates a message as `""` at a second cursor and re-sends its full text as deltas 🟢
+Starting around Dec 19–20 2026 (`serviceVersion: 1.0.03638.75110` / `.75124`), Chathub began sending a
+second `update` frame carrying the same `cursor` and `messageId` with `text: ""` (and empty card text),
+followed by a `writeAtCursor` delta containing the entire reply again, then `isLastUpdate: true` — the same
+restatement pattern StreamHub has sent since §40 F107.
+
+- **Upstream trigger, not a proxy regression:** 0 of 11,216 historical Chathub frame dumps from Sep 2026
+  through 2026-12-18 (through `serviceVersion: 1.0.03638.74882`, including 1,470 `Claude_Opus` turns and 207
+  `Gpt_5_5_Chat` turns) contained a second cursor frame on the same `messageId`. On 2026-12-20,
+  `Claude_Opus` emitted the empty second cursor even under minimal legacy options (`M365_NO_IMAGE_GEN=1
+  M365_NO_CODE_INTERPRETER=1 M365_SAVE_HISTORY=1 M365_NO_SESSION_ROUTING=1`).
+- **Observed doubling before the fix:** on 2026-12-19 on a premium account, `gpt-5.5` / `m365-copilot` (4/4)
+  and `claude-opus-5.5` (4/4) returned doubled replies (`"PING7PING7"`) while `claude-sonnet-5.5`,
+  `claude-auto` (StreamHub), and `claude-opus-4.8` were 0/4. On 2026-12-20 on another premium account,
+  `claude-opus-5.5` doubled 3/3 (unstreamed default, unstreamed minimal legacy, streamed), with 0 deltas
+  before the empty second cursor on short replies (`cursor("PING7")` → `cursor("")` → `writeAtCursor("PING7")`).
+  `TurnTextComposer.restart` had been gated on `streamHub`, so Chathub skipped the empty restatement and
+  appended the re-sent delta to the existing text.
+- **Fix and verification (#224):** `handleUpdateArg` now calls `composer.restart(cursorId, text)` on Chathub
+  cursor frames when `text === ""`, keeping shorter non-empty snapshots on `composer.snapshot` so deltas can
+  continue past `[word]:` stripping (F111). Replaying 11,281 historical Chathub frame dumps changed only the
+  6 turns from 2026-12-20 with an empty second cursor (each from doubled output to single output) and 0 of
+  the other 11,275 turns. Live verification on `claude-opus-5.5` confirmed unstreamed short replies, a
+  streamed 4-line reply where `isLastUpdate` stripped `[idx]:\n    ` while the re-sent delta kept it, and a
+  tool-agent (`3PDeclarativeAgent`) `bash` tool call.

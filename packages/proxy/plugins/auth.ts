@@ -62,6 +62,7 @@ export default defineNitroPlugin(async () => {
     notifyAuthFailure(reason);
     throw err;
   }
+  console.log("Authentication succeeded");
   if (enabledBackends().some((b) => b !== "chat")) {
     void trackRuntimeConversations().then((n) => {
       if (n > 0) console.log(`Deleted ${n} Cowork/Code conversation(s) an earlier proxy left`);

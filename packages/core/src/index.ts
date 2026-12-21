@@ -40,6 +40,9 @@ export { getOrCreateAgent, getEnvironmentUrl, environmentUrlFromName } from "./a
 export {
   decodeJwt,
   getToneForModel,
+  TONE_THINKING_LEVELS,
+  thinkingLevelsForModel,
+  thinkingLevelFor,
   getAvailableModels,
   getScenarioForTone,
   getScenarioForModel,
@@ -148,6 +151,7 @@ export {
   resetRuntimeTracking,
   runtimeCatalog,
   runtimeEffort,
+  runtimeModelEfforts,
   runtimeFailure,
   sseEvents,
   textItems,
@@ -214,6 +218,13 @@ export {
 } from "./tools.js";
 
 export { createLogger, trunc, LOG_PATH, FRAME_DIR, fileLoggingEnabled } from "./log.js";
+export {
+  envFlag,
+  optionalEnvFlag,
+  parseEnvFlag,
+  setEnvFlagWarningSink,
+  type EnvLike,
+} from "./env-flags.js";
 export {
   budgetConfig,
   parseEvents,

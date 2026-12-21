@@ -127,9 +127,15 @@ hypothesis that teaches us something.
 | Package | Role |
 |---|---|
 | `@m365-copilot/core` | auth (MSAL+Playwright), WebSocket client, sessions, agent mgmt, tool formatting, schemas |
-| `@m365-copilot/proxy-lib` | OpenAI↔M365 translation: framework-free `createApp()` fetch handler, `SessionPool`, handler, tool-call parsing |
+| `@m365-copilot/proxy-lib` | OpenAI↔M365 translation: framework-free `createApp()` fetch handler, `SessionPool`, handler, tool-call parsing; the Responses (Codex) and Anthropic Messages (Claude Code) endpoints on top of the handler |
 | `@m365-copilot/proxy` | standalone **Nitro** service / proxy binary (`m365-proxy`); file-based `routes/`, startup-auth `plugins/`, builds to `.output/` |
 | `@m365-copilot/openclaw-plugin` | OpenClaw config generator + setup CLI |
+
+`m365-copilot-api`, a CLI that runs Chat (in-process proxy-lib) and Cowork/Code (the agent runtime,
+directly) from the shell for coding agents, lives in its own repository,
+[andyzengmath/m365-copilot-api](https://github.com/andyzengmath/m365-copilot-api). It builds on `core`
+and `proxy-lib` through a pinned git submodule, so a change to what they export can break it when the
+submodule moves.
 
 `scripts/` holds RE probes + dev tools (`_probe-chat` helper, `proxy-verify`,
 frame/optionsSets/tone probes, `gateway-*` captures) and **`scripts/bench/`** — the
@@ -146,6 +152,10 @@ pnpm test:live      # M365_LIVE=1; live tests that hit real M365 (uses quota)
 
 - ESM with `.js`-suffixed relative imports (tsdown/Node ESM). Keep that convention.
 - Zod for boundary validation. No `console.log` in library code — use `createLogger`.
+- Read an on/off variable (`M365_…=1`) with `envFlag` or `optionalEnvFlag`
+  (`packages/core/src/env-flags.ts`), not from `process.env`: a truthiness test reads `0` and
+  `false` as on (#197). A test in `env-flags.test.ts` fails on a direct read of a variable that
+  the helper reads elsewhere.
 - `vitest run` skips live tests unless `M365_LIVE=1` (see `describe.skipIf`).
 
 ## Running against real M365 (important)
@@ -250,7 +260,8 @@ pnpm test:live      # M365_LIVE=1; live tests that hit real M365 (uses quota)
   (`priority-access.ts`) and `meteredBudgetOf()` maps a model to one; walls are remembered per budget.
   GPT-6.1 Sol's and GPT-6.2 Sol's (`GPT61SolQuery*` / `GPT62SolQuery*`, daily and weekly) are listed for `usage`
   and `metering.mjs`, and no model maps to them; so is GPT-6.3 Astra's (`GPT63AstraQuery*`), 0 in a non-premium
-  account's map and absent from a premium account's, whose turns lowered no key on any route (§70 F196).
+  account's map and absent from a premium account's, whose turns lowered no key on any route (§70 F196). An
+  account billed in Copilot credits has the keys at 0 too and is served all the same (§73): a 0 there is no wall.
   On a premium account each `Gpt_62_Sol_Reasoning` turn spent its
   budget on every route, the included scenario's too (§66 F186), and each `Gpt_61_Sol_Reasoning` turn spent its
   budget over StreamHub and on the paid scenario, not on the included one (F188); other accounts haven't been
@@ -260,9 +271,10 @@ pnpm test:live      # M365_LIVE=1; live tests that hit real M365 (uses quota)
 - **`claude-opus-4.8` is the same tone on the included scenario — only on a premium account, and
   unmetered.** It replaced Opus 4.5 (`claude-opus-4.5`, now an alias) unannounced between Oct 4 and
   Oct 11 2026, so re-run the self-ID probes now and then. Opus 4.5 served only through the tool agent;
-  Opus 4.8 serves agent-less too, so tool-less requests go without it. On a non-premium account it is
-  the dead route on both paths: there is no fallback (it is NOT in `PREMIUM_ONLY_AGENT_TONES`), and
-  `isPremiumOnlyModel` turns the `InternalError`s into a 502 that says so. Its tool requests keep the
+  Opus 4.8 serves agent-less too, so tool-less requests go without it. On a non-premium account it now
+  returns `ClaudeUnavailableForLicense` on both paths (§72 F209; previously the dead route on both paths,
+  where `isPremiumOnlyModel` turns `InternalError`s into a 502 saying so — there is no fallback, and it is
+  NOT in `PREMIUM_ONLY_AGENT_TONES`). Its tool requests keep the
   agent (§36): agent-less ties on the bench but costs 22% more turns in real pi (F90), and has its own
   code interpreter, which it works in under a framing that doesn't steer it out (`baseline` 1/10 vs
   8/10), and writes its own `<tool_response>`s (13 of 134 turns, 0 with the agent; F91). Routing is the
@@ -276,9 +288,10 @@ pnpm test:live      # M365_LIVE=1; live tests that hit real M365 (uses quota)
   bench it. See docs/hypotheses.md §24, §36.
 - **`claude-auto` (`Claude_Auto`) answers as Opus 5.5, and M365 doesn't charge its StreamHub turns to
   Opus's budget.** The tone self-IDs as Opus 5.5 on the paid scenario. Over Chathub's paid scenario each
-  turn lowers `ClaudeOpusQuery*` by 1, as `Claude_Opus` does; over StreamHub it lowered nothing (0 of 47
-  turns, 37 of them through the proxy), while StreamHub's `Claude_Opus` and `Claude_Sonnet` turns still
-  spent their budgets (7 of 7, 3 of 3).
+  turn lowers `ClaudeOpusQuery*` by 1, as `Claude_Opus` does (6/6 Chathub paid turns on Dec 15); over
+  StreamHub it lowered nothing (0 of 47 turns on Nov 23, 37 of them through the proxy, and 0 of 8 on Dec 15,
+  §72 F209), while StreamHub's `Claude_Opus` and `Claude_Sonnet` turns still spent their budgets (7 of 7,
+  3 of 3; re-confirmed Dec 15: 4/4 `Claude_Opus` StreamHub turns and 1/1 `Claude_Sonnet` `officeweb` turn).
   StreamHub reports no `metering`, so the allowances were read with Chathub paid-scenario turns before
   and after (E-METER repeats it with `scripts/metering.mjs`). So `claude-auto` is sent over StreamHub whatever
   `M365_TRANSPORT` says (`STREAMHUB_MODELS`, `getTransportForModel`), under the paid scenario
@@ -286,7 +299,7 @@ pnpm test:live      # M365_LIVE=1; live tests that hit real M365 (uses quota)
   The web client's own "Opus 5.5" item sends `Claude_Opus`, and its selector has no `Claude_Auto` item
   (F177; `scripts/chathub-tones.mjs` lists the selector's items with no chat turn, F178). Microsoft can
   start charging these turns at any time without notice: re-run the probe before relying on it. See
-  docs/hypotheses.md §62.
+  docs/hypotheses.md §62, §72.
 - **Entitlement-gated ≠ metered.** `gpt-6-think-deeper` (`Gpt_6_Reasoning`) and `claude-sonnet-5`
   (`Claude_Sonnet_5`) need the same paid
   scenario as Opus but carry **no** priority-access budget and throttle like everything else,
@@ -296,17 +309,38 @@ pnpm test:live      # M365_LIVE=1; live tests that hit real M365 (uses quota)
   default is per-model (Opus `relay_batch` for its turn-counted budget and the jailbreak classifier,
   §24 F56/F60; GPT-6 a user-voice relay for its sandbox, batched since §25 — see the agent bullet
   below). See docs/hypotheses.md §17, §22, §25.
+- **`reasoning_effort` is Chat's `thinkingLevel` — only for the tones whose selector item lists levels.**
+  The web client's selector (`RefreshNavPane`, `scripts/chathub-tones.mjs`) gives an item `thinkingLevels`
+  (GPT-6.3 Astra and Fable `low` … `max`, Grok `low` … `high`), and the request carries the pick as
+  `thinkingLevel` beside `tone`, on both transports. `TONE_THINKING_LEVELS` / `thinkingLevelFor` (`copilot.ts`)
+  send the request's effort for those tones (Codex's `ultra` as the highest) and nothing otherwise: the server takes any string silently
+  (an unknown level answered as the default), so a level on another tone proves nothing. It works: GPT-6.3
+  Astra at `max` reasoned 87–101 s and solved what the default (60–69 s) didn't (§73 F211). The included
+  scenario's `Gpt_63_Astra_Reasoning` answered in ~5 s without reasoning at every level, so that tone is in
+  `PAID_SCENARIO_TONES` (F212) — measure a level's effect on each scenario before trusting a tone's default
+  route. And on each kind of account: on a premium account not billed in credits (no `GPT63AstraQuery*` keys
+  in its metering map, no selector item) the tone didn't reason on any route at any level, and `Claude_Fable`
+  self-IDed as a GPT model (F221). `scripts/thinking-level-probe.mjs` is the probe.
+- **One turn can read more than a conversation keeps.** GPT-6.3 Astra answered a 2.6M-character turn
+  (1,009,188 o200k tokens), but M365 didn't keep a 900k opening for the next turn, and over the proxy's
+  400 kB parts it lost the first part (§73 F213), as GPT-6.x does past ~270k. So `/v1/models` labels the
+  window a conversation gets (`_272k`), not the one-turn number; `M365_TURN_CHUNK_BYTES=0` gives a one-off
+  request the long window. `scripts/context-needle-probe.mjs` measures it.
 - **One tone can be two models — `Claude_Sonnet` is Sonnet 4.6 (included) and Sonnet 5.5 (paid);
   `Claude_Sonnet_5` is Sonnet 4.6 (included) and Sonnet 5 (paid).** Microsoft swapped the paid
   `Claude_Sonnet` from Sonnet 5 to 5.5 on 2026-10-06 and moved Sonnet 5 to the new tone, unannounced
-  (self-ID + a new `metering` key gave it away), so re-run the self-ID probes now and then.
+  (self-ID + a new `metering` key gave it away), and by 2026-12-15 Sonnet 5.5's stated cutoff had moved
+  from `2026-01` to `2026-06` (emitting `ChainOfThoughtSummary` on every Chathub paid turn including
+  self-ID, §72 F207), so re-run the self-ID probes now and then.
   So routing follows the **model ID** (`getScenarioForModel`, `PAID_SCENARIO_MODELS`), and so does
   the framing default (`defaultFramingForModel`). Never add `Claude_Sonnet` to
   `PAID_SCENARIO_TONES` — that silently turns `claude-sonnet` into Sonnet 5.5 (and spends its
-  budget). `Claude_Sonnet_5` is in that set because nothing maps it for 4.6, and so is `Gpt_62_Chat`
-  (`gpt-6.2`): on the included scenario it answers as `Gpt_5_5_Chat` does there, not as the GPT-6.2 its
-  selector item names (§71 F202). A liveness probe can't see this (all are `DeepLeo`); a self-ID or a
-  question about recent events can. See docs/hypotheses.md §21, §26, §71, #37.
+  budget). `Claude_Sonnet_5` is in that set because nothing maps it for 4.6, and so are `Gpt_62_Chat`
+  (`gpt-6.2`), `Gpt_62_Sol_Reasoning` (`gpt-6.2-sol`), and `Gpt_62_Astra_Reasoning` (`gpt-6.2-astra`): on
+  the included scenario `Gpt_62_Chat` answers as `Gpt_5_5_Chat` (`2024-06`) instead of GPT-6.2 (`2026-04`,
+  §71 F202), and `Gpt_62_Sol_Reasoning` / `Gpt_62_Astra_Reasoning` downgrade to a `2025-12` one-message model
+  instead of their `2026-06` / `2026-05` models (§72 F207–F209). A liveness probe can't see this (all are
+  `DeepLeo`); a self-ID or a question about recent events can. See docs/hypotheses.md §21, §26, §71, §72, #37.
 - **Sonnet 5 has its own tools in a remote sandbox (Sonnet 5.5 too) and reads `<system>` tags as an injection.**
   Nothing client-side disables `bash_tool`/`create_file` (`/home/claude`), and a `<system>` block in
   the user turn makes it disregard the framing and work there ("no such file"). Its default is the
@@ -335,6 +369,9 @@ pnpm test:live      # M365_LIVE=1; live tests that hit real M365 (uses quota)
   `scripts/agent-tone-probe.mjs` says so. Agent-less also means M365's code interpreter is on, and under `baseline` GPT-6
   worked there instead of acting (0/30); relay fixed that (30/30; 5/5 in real pi), and its default is now
   `relay_batch` (20/20 at a third fewer turns, 10/10 in real pi). See docs/hypotheses.md §22, §25.
+  `Mai_Auto` (`mai-flash` / `mai-auto`, "MAI Flash" on rolled-out accounts, §76) keeps the tool agent on
+  Chathub (which removes its remote Code Interpreter sandbox: 10/10 vs 15/20 agent-less) and defaults to
+  `relay_batch` (10/10 vs `honest` 5/10 with the agent, p = 0.033).
 - **Some tones take the agent only on a premium account — and nothing on the token says which
   account this is.** `Gpt_6_Sol_Reasoning` (`gpt-6-sol`) serves with the agent on a premium account
   and is the dead route (`InternalError`) on a non-premium one. By November a non-premium account is
@@ -425,8 +462,9 @@ pnpm test:live      # M365_LIVE=1; live tests that hit real M365 (uses quota)
   `M365_SCENARIO`. Don't send it down the empty-reply retries, and don't count it with `noteOutcome(true)`:
   it isn't the thread-rate throttle. The empty-reply path re-checks the tool agent only for a turn that
   carried it (#150). A premium account got the same turn, with `turnState: Failed`, from `Gpt_62_Chat` on the
-  paid scenario in 3 of 298 sweep turns with the agent, and the retry answered each (§71 F205). For that tone a
-  non-premium account gets the model refusal, so agent-less the 502 and its advice would be wrong (H71c, #215).
+  paid scenario in 3 of 298 sweep turns with the agent (where the retry answered each, §71 F205) and in 1 of
+  3 logic-puzzle turns without the agent (§72 F208, confirming H71c). For that tone a
+  non-premium account gets the model refusal, so agent-less the 502 and its advice are wrong (#215).
 - **StreamHub turns are Work IQ turns unless `M365_WORK_IQ=0`.** They are the web client's request with its
   Work IQ switch on (`officeweb` and the `bizchat-as-gpt-scenario` entry), and M365 then searches the
   user's OneDrive and SharePoint on its own and answers from them, other people's documents included.
@@ -438,7 +476,9 @@ pnpm test:live      # M365_LIVE=1; live tests that hit real M365 (uses quota)
   default; an ID without parentheses always stays on Chat). Its turns are charged to the user's Copilot
   credits, hundreds for a 2M-character turn (README *Credit usage*), so don't sweep them. Its models
   follow the runtime's live catalog (`runtimeCatalog`), which dropped every GPT model on Nov 19 2026 and
-  refuses what it doesn't list (§48 F137). The handler skips Chat's machinery there: turn budget,
+  refuses what it doesn't list (§48 F137). `reasoning_effort` goes as a level the model's catalog entry
+  lists (`runtimeEffort`): Codex's `ultra` as its highest, `max` on GPT-6.2 Sol as `xhigh`, where it stops.
+  The handler skips Chat's machinery there: turn budget,
   degradation backoff, tool agent, priority access, the Bing fallback, parts (`turnLimit` 0) and the 12k
   output ceiling. The runtime keeps the history; a turn ends at `rl ok`/`fail`. Its conversations show in
   the user's Copilot app until deleted (no temporary mode), so the proxy deletes the ones it leaves (five
@@ -586,19 +626,33 @@ pnpm test:live      # M365_LIVE=1; live tests that hit real M365 (uses quota)
   body, no edit pair; opencode's `edit` with `oldString`/`newString`) the model writes `oldString: <first
   line>` and the rest of the text below it, so a string value runs on to the next `key:` line (#82). A
   tool with a body still ends its header at the first line that isn't `key:`; don't extend the run-on to it.
-- **Claude Code and Codex arrive through copilot-api, as `claude-cli/…` / `codex…` user-agents.**
+- **Claude Code and Codex arrive as `claude-cli/…` / `codex…` user-agents, straight to `/v1/messages` and
+  `/v1/responses` or through copilot-api.** The two endpoints (`messages.ts`, `responses.ts`) turn each
+  request into one chat-completions request for `handleChatCompletion` and re-emit its stream
+  (`chat-events.ts`); keep the M365 side in that one handler. `/v1/models` serves Codex its catalog
+  (`codexCatalog`: the brief, direct tools, §47's windows), which Codex 0.157 fetches only with
+  `model_catalog_url` + a provider key + `api_key_model_discovery` (§74 F218). Codex 0.173 sends every tool in
+  a namespace: the model sees `<namespace>__<name>` (`functions__exec`) and calls go back with their
+  `namespace` (F220); `m365/<id>` model names are read as `<id>`. Claude Code 2.1 sends a
+  `system` message between turns: it goes as user text, never `<system>` (F217). Its `auto` permission
+  mode vets commands with a fresh 142k-character conversation each, so M365 settings pin `acceptEdits` (F216).
   Codex's Code Mode `exec` (`functions__exec` there) runs JavaScript, not a shell: `findShellTool`
   keeps it as the last resort and every shell fence routed to it becomes a nested
   `tools.exec_command` call (`codeModeShellScript`) — don't route fences to it raw or drop the
-  wrapper. For those user-agents a stream that fails after its 200 ends as assistant text
-  (`M365_STREAM_ERROR_MODE`): copilot-api can't parse the error chunk, and Claude Code retried
-  the turn ten times, each retry opening fresh conversations. Claude Code's `Bash` is Git Bash on
+  wrapper. Through copilot-api, for those user-agents a stream that fails after its 200 ends as
+  assistant text (`M365_STREAM_ERROR_MODE`): copilot-api can't parse the error chunk, and Claude Code
+  retried the turn ten times, each retry opening fresh conversations. The native endpoints read the
+  chunk themselves (`streamErrors: "chunk"`) and answer with their API's error: the handler's status
+  when the client doesn't stream, `response.failed` or an `error` event when it does — text there
+  would read as a finished turn. Through `/v1/responses`, every custom (freeform) tool has one
+  `input` param, so `findShellTool` takes an `input`-only tool for the shell only when its name reads
+  like one (never `apply_patch`). Claude Code's `Bash` is Git Bash on
   Windows, so it gets no PowerShell note (`shellDialect` reads it as POSIX). The client's
   `prompt_cache_key` (its session id) scopes the conversation key, on top of the opener and the
   tool names. Their identity lines ("You are a Claude agent, built on Anthropic's Claude Agent
   SDK", "…running in the Codex CLI") and `<system-reminder>` blocks make M365's models refuse ("I'm
   Microsoft Copilot") — not Disengage. `M365_HARNESS_PROMPT=clean|lean` strips them (`harness.ts`;
-  Sonnet 5 in Claude Code 0/3 → 6/6). See docs/claude-code-codex.md, docs/hypotheses.md §39.
+  Sonnet 5 in Claude Code 0/3 → 6/6). See docs/claude-code-codex.md, docs/hypotheses.md §39, §74.
 - **Account degradation is THREAD-rate, not message-count** (docs/hypotheses.md §9 F13).
   Microsoft throttles *conversations started*, not messages sent — the per-conversation
   counter resets each thread. A bench that opens one fresh conversation per task burns the

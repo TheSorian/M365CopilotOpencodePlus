@@ -1,4 +1,5 @@
 import WebSocket from "ws";
+import { envFlag } from "./env-flags.js";
 import type { ImageAnnotation } from "./image-input.js";
 import type { FileAnnotation } from "./file-upload.js";
 import { appendFileSync, mkdirSync } from "node:fs";
@@ -18,6 +19,7 @@ import {
   decodeJwt,
   getToneForModel,
   getTurnRouting,
+  thinkingLevelFor,
   toneUsesWebSearch,
   workIqEnabled,
   type CopilotStream,
@@ -83,7 +85,7 @@ const IMAGE_GEN_OPTIONS_SETS = [
 // per-request NDJSON file under FRAME_DIR (~/.config/opencode-m365/frames/, or
 // M365_FRAME_DIR). Cheap to run in production; gives us forensic data when M365
 // starts emitting new fields.
-const DUMP_FRAMES = !!process.env.M365_DUMP_FRAMES;
+const DUMP_FRAMES = envFlag("M365_DUMP_FRAMES");
 function dumpFrame(requestId: string, parsed: unknown, direction: "recv" | "send") {
   if (!DUMP_FRAMES) return;
   try {
@@ -351,10 +353,11 @@ export class TurnTextComposer {
     this.texts.set(key, current + text);
   }
 
-  /** A StreamHub cursor frame: message `id` now reads exactly `text`, and the
-   *  following deltas extend it. StreamHub restates a message at each cursor,
-   *  usually empty, and then re-sends its whole text as deltas, so folding the
-   *  restatement in (as `snapshot` does) would duplicate the message. */
+  /** A cursor restatement: message `id` now reads exactly `text`, and the
+   *  following deltas extend it. StreamHub restates a message at each cursor
+   *  (usually empty) and Chathub also sends an empty cursor restatement before
+   *  re-sending the message's whole text as deltas, so folding the restatement
+   *  in (as `snapshot` does) would duplicate the message. */
   restart(id: string, text: string): void {
     this.target = id;
     this.endRun(id);
@@ -476,6 +479,9 @@ export interface ChatTurnOptions {
   /** Called with each piece of the model's chain of thought as it arrives
    *  (ChainOfThoughtComposer); the whole of it is `stream.reasoning`. */
   onReasoning?: (delta: string) => void;
+  /** The request's `reasoning_effort`, sent as the turn's `thinkingLevel` when
+   *  the tone takes one (copilot.ts `thinkingLevelFor`). */
+  reasoningEffort?: string;
 }
 
 export interface CopilotSessionOptions {
@@ -528,7 +534,7 @@ export function buildCopilotWebSocketHeaders(conversationId: string): Record<str
     "Accept-Language": "en-US,en;q=0.9",
     "Cache-Control": "no-cache",
     "Pragma": "no-cache",
-    ...(process.env.M365_NO_SESSION_ROUTING ? {} : { "X-RoutingParameter-SessionKey": conversationId }),
+    ...(envFlag("M365_NO_SESSION_ROUTING") ? {} : { "X-RoutingParameter-SessionKey": conversationId }),
   };
 }
 
@@ -645,9 +651,10 @@ export class CopilotSession {
     // the paid one only.
     // See getScenarioForModel / docs §5.
     const tone = getToneForModel(model);
+    const thinkingLevel = thinkingLevelFor(tone, opts?.reasoningEffort);
     const { transport, scenario, licenseType } = getTurnRouting(model);
     const streamHub = transport === "streamhub";
-    log.info(`Routing: tone=${tone}, scenario=${scenario}, licenseType=${licenseType}, transport=${transport}`);
+    log.info(`Routing: tone=${tone}${thinkingLevel ? `, thinkingLevel=${thinkingLevel}` : ""}, scenario=${scenario}, licenseType=${licenseType}, transport=${transport}`);
 
     const params = streamHub
       ? buildStreamHubParams({
@@ -898,12 +905,13 @@ export class CopilotSession {
         ws.send(JSON.stringify(frame) + RS);
       };
 
-      // Once the turn ends the composer is authoritative: StreamHub restates a
-      // message and re-sends its text (TurnTextComposer.restart), so its final
-      // text can differ from what the streaming fold kept, and on either
-      // transport the deltas restore what M365's post-processing stripped from
-      // the final snapshot (restoreStrippedBrackets). The part of it the stream
-      // hasn't carried yet goes out as one last delta, when it extends what did.
+      // Once the turn ends the composer is authoritative: StreamHub (at any
+      // cursor) and Chathub (at an empty cursor) restate a message and re-send
+      // its text (TurnTextComposer.restart), so its final text can differ from
+      // what the streaming fold kept, and on either transport the deltas restore
+      // what M365's post-processing stripped from the final snapshot
+      // (restoreStrippedBrackets). The part of it the stream hasn't carried yet
+      // goes out as one last delta, when it extends what did.
       const settleAnswer = () => {
         const final = composer.finalText;
         if (final !== composer.text) log.info("Restored text M365 stripped from the final snapshot ([word]: tokens) from the deltas");
@@ -1061,7 +1069,7 @@ export class CopilotSession {
               // agent-path "replace X→Y" Disengage (F17/F21). The GUI sends a rich
               // set + NO agent; we send [] + agent and Disengage.
               optionsSets: [
-                ...((!agentId && !process.env.M365_NO_CODE_INTERPRETER) ? CODE_INTERPRETER_OPTIONS_SETS : []),
+                ...((!agentId && !envFlag("M365_NO_CODE_INTERPRETER")) ? CODE_INTERPRETER_OPTIONS_SETS : []),
                 ...(wantImages ? IMAGE_GEN_OPTIONS_SETS : []),
                 ...(process.env.M365_EXTRA_OPTIONSSETS ? process.env.M365_EXTRA_OPTIONSSETS.split(",").map((s) => s.trim()).filter(Boolean) : []),
               ],
@@ -1168,6 +1176,8 @@ export class CopilotSession {
                 : {}),
               isSbsSupported: true,
               tone,
+              // The web client sends the level picked for this tone beside it (thinkingLevelFor).
+              ...(thinkingLevel ? { thinkingLevel } : {}),
               renderReferencesBehindEOS: true,
               disconnectBehavior: "continue",
         };
@@ -1249,6 +1259,7 @@ export class CopilotSession {
           ...(workIqEnabled() ? { gpts: [{ id: "bizchat-as-gpt-scenario", source: "BuiltInAgents" }] } : {}),
           plugins: args.plugins ?? [],
           tone,
+          ...(thinkingLevel ? { thinkingLevel } : {}),
           disconnectBehavior: "continue",
         };
         const ping = { type: 6 };
@@ -1364,9 +1375,16 @@ export class CopilotSession {
             }
             if (m.author !== "bot" || m.messageType) continue;
             if (m.messageId) answerMessageIds.add(m.messageId);
-            const text = cursorId && m.messageId === cursorId ? cursorBaseText(m, msgUpdate.data.cursor?.j) : m.text;
+            const isCursorMsg = !!cursorId && m.messageId === cursorId;
+            const text = isCursorMsg ? cursorBaseText(m, msgUpdate.data.cursor?.j) : m.text;
             if (typeof text !== "string") continue;
-            if (streamHub && cursorId && m.messageId === cursorId) {
+            // Since Dec 2026 Chathub also restates a message as empty at a second
+            // cursor and then re-sends its whole text as deltas, as StreamHub does;
+            // folding the empty restatement in doubled every reply ("PING7PING7").
+            // Only an empty cursor restatement restarts the message on Chathub: a
+            // shorter non-empty snapshot still folds as before so deltas can
+            // continue past stripped text (restoreStrippedBrackets).
+            if (isCursorMsg && (streamHub || text === "")) {
               composer.restart(cursorId, text);
               advance(composer.text);
             } else if (text) {

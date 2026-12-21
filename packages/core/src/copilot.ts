@@ -1,3 +1,4 @@
+import { envFlag, optionalEnvFlag } from "./env-flags.js";
 import { JwtClaims } from "./schemas.js";
 import type { MeteredBudget } from "./priority-access.js";
 
@@ -23,6 +24,17 @@ const MODEL_TONES: Record<string, string> = {
   "m365-copilot": "magic",
   "auto": "magic",
 
+  // MAI Flash (`Mai_Auto`, listed as "MAI Flash" / Microsoft in the web
+  // client's model selector on accounts where it has rolled out; docs §76).
+  // Serves on the included scenario, with or without the tool agent (attaching
+  // the agent removes its remote Code Interpreter sandbox), and emits
+  // ChainOfThoughtSummary messages. On accounts whose selector does not list
+  // it, the validator still accepts the tone and serves the account/scenario's
+  // GPT fallback (2024-06 included, 2025-12 paid). No metering key exists for
+  // it in any account's map.
+  "mai-flash": "Mai_Auto",
+  "mai-auto": "Mai_Auto",
+
   // Generic modes. No unversioned tone survives: `Gpt_Quick`, `Gpt_Chat` and
   // `Gpt_Reasoning` are all REJECTED, so these pin to a versioned tone.
   // GPT-5.5 over GPT-5.6, deliberately (bench, confab-retry off, §19): 5.5
@@ -39,7 +51,8 @@ const MODEL_TONES: Record<string, string> = {
   "claude-sonnet-4.5": "Claude_Sonnet",
   "claude-sonnet-4.6": "Claude_Sonnet",
   // Same tone, paid scenario: Claude Sonnet 5.5 (self-IDs "Claude Sonnet 5.5",
-  // knowledge cutoff 2026-01, since 2026-10-06). The scenario comes from
+  // knowledge cutoff 2026-06 as of 2026-12-15, docs §72; was 2026-01 when
+  // introduced on 2026-10-06, §26). The scenario comes from
   // PAID_SCENARIO_MODELS. Metered, like Opus 5.5 (METERED_BUDGETS).
   "claude-sonnet-5.5": "Claude_Sonnet",
   // Sonnet 5 moved to a tone of its own when Sonnet 5.5 took over the paid
@@ -66,8 +79,10 @@ const MODEL_TONES: Record<string, string> = {
   // "Claude Opus 4.8", cutoff 2026-01, 2026-10-13), outside the priority-access
   // budget. It replaced Opus 4.5 some time between 2026-10-04 and 2026-10-11,
   // and unlike Opus 4.5, which served only with the tool agent attached, it
-  // serves agent-less too; on a non-premium account it is the dead route either
-  // way (docs §36). `claude-opus-4.5` is a legacy alias for the same route.
+  // serves agent-less too; on a non-premium account it now returns
+  // `ClaudeUnavailableForLicense` on both paths (docs §72 F209; previously the
+  // dead route either way, §36). `claude-opus-4.5` is a legacy alias for the
+  // same route.
   "claude-opus-4.8": "Claude_Opus",
   "claude-opus-4.5": "Claude_Opus",
 
@@ -112,22 +127,29 @@ const MODEL_TONES: Record<string, string> = {
   // errors outright, rather than deflecting via BotConnection the way
   // `Gpt_5_6_Chat` did before its gate lifted (§12.15/§18 — those two states
   // are not the same thing, and only one of them can come good later), so
-  // there is no chat variant to map. Like `Claude_Opus`, this tone is
-  // entitlement-gated and only serves under the paid scenario; unlike Opus it
+  // there is no chat variant to map. Like `Claude_Opus`, this tone was
+  // entitlement-gated and only served under the paid scenario; unlike Opus it
   // is NOT separately metered (see PAID_SCENARIO_TONES below and docs §5).
+  // On 2026-12-15 on a premium account it served `DeepLeo` on both scenarios
+  // and over StreamHub `officeweb`, with and without the tool agent, self-IDed
+  // as `GPT 5.5` with a `2024-06` cutoff (5/6; `2025-08` once) and answered
+  // `unknown` to May 2025+ events on both scenarios (docs §72). A non-premium
+  // account is still refused it (`PremiumModelUnavailableForLicense`). Kept in
+  // PAID_SCENARIO_TONES and AGENTLESS_TOOL_TONES in case upstream restores GPT-6.
   "gpt-6-think-deeper": "Gpt_6_Reasoning",
 
   // GPT-6 Sol ("GPT 6.0 Sol" in the web client, which doesn't call it Think
   // Deeper — hence no `-think-deeper` suffix). Self-IDs as "GPT-6 reasoning
-  // model". Unlike `Gpt_6_Reasoning` it is NOT entitlement-gated: it serves on
-  // the included scenario on premium and non-premium accounts alike (#23,
-  // tone-probe 2026-10-02, 4/4 + 2/2), so it stays out of PAID_SCENARIO_TONES.
-  // What depends on the account is the tool agent — see
-  // PREMIUM_ONLY_AGENT_TONES. `Gpt_6_Sol_Chat` is accepted too and unmapped: on
-  // the included scenario it self-IDs as the GPT-5 chat model on both accounts,
-  // agent or not; on the paid scenario and over StreamHub's `officeweb` it
-  // self-IDs as GPT-6 reasoning, and the web client's "GPT-6" item sends it
-  // (docs §63 F179, F180, H63a).
+  // model" (on 2026-12-15: "Microsoft Copilot (version not disclosed); 2025-12"
+  // on both scenarios). Unlike `Gpt_6_Reasoning` it is NOT entitlement-gated:
+  // it serves on the included scenario on a premium account (#23, tone-probe
+  // 2026-10-02, 4/4 + 2/2; non-premium accounts are now refused by licence),
+  // so it stays out of PAID_SCENARIO_TONES. What depends on the account is the
+  // tool agent — see PREMIUM_ONLY_AGENT_TONES. `Gpt_6_Sol_Chat` is accepted too
+  // and unmapped: on 2026-12-15 it gave a `2025-12` cutoff on both scenarios
+  // on a premium account (previously `2024-06` on included and GPT-6 reasoning
+  // on paid / StreamHub `officeweb`, docs §63 F179, F180, §72), and a
+  // non-premium account is refused it (`PremiumModelUnavailableForLicense`).
   "gpt-6-sol": "Gpt_6_Sol_Reasoning",
 
   // GPT-6.1 Sol ("GPT-6.1 Sol" in the web client). Routed like GPT-6 Sol: the
@@ -149,16 +171,22 @@ const MODEL_TONES: Record<string, string> = {
   // GPT-6.2 Sol and GPT-6.2 Astra ("GPT-6.2 Sol" / "GPT-6.2 Astra" in the web
   // client since 2026-11-17; the picker marks Astra "Uses credits"). Picking
   // either sends its tone and no other model field (capture, docs §45 F120).
-  // Both serve on the included scenario, where the proxy keeps them, like
-  // GPT-6.1 Sol: the paid scenario's metering carries `GPT62SolQuery*` and
-  // `GPT62AstraQuery*` budgets (F121). On a premium account on 2026-11-28 a
-  // `Gpt_62_Sol_Reasoning` turn lowered `GPT62SolQueryDaily` and
-  // `GPT62SolQueryWeekly` by 1 on the included scenario as well as on the paid
-  // one and over StreamHub (§66 F186), so there the included scenario avoids no
-  // budget. Other accounts haven't been read (H66a), and meteredBudgetOf maps
-  // `gpt-6.2-sol` to no budget. Over StreamHub every Astra turn reports a
-  // charge to the user's Copilot credits; Sol's don't (F122). Both self-ID as
-  // "the GPT-6 reasoning model", as they do in the web client itself.
+  // Both are in PAID_SCENARIO_TONES since 2026-12-15 (docs §72): on a premium
+  // account, Chathub's paid scenario and StreamHub's `officeweb` serve the
+  // 2026 models (`Gpt_62_Sol_Reasoning` cutoff `2026-06`, knows May 2026
+  // events; `Gpt_62_Astra_Reasoning` cutoff `2026-05`, knows March 2026
+  // events; both emit two-message streamed reasoning commentary), whereas the
+  // included scenario downgrades both to a `2025-12` one-message model. Both
+  // work with the tool agent on the paid scenario while preserving their 2026
+  // cutoffs, and a non-premium account is refused both on the included scenario
+  // with or without the agent (`PremiumModelUnavailableForLicense`), while the
+  // paid scenario serves a non-premium account no model (§61 F171), so routing
+  // them on the paid scenario removes no route from any account. On a premium
+  // account each `Gpt_62_Sol_Reasoning` turn lowers `GPT62SolQueryDaily` and
+  // `GPT62SolQueryWeekly` by 1 on both scenarios (§66 F186, §72 F209), so the
+  // included scenario avoided no budget anyway; `Gpt_62_Astra_Reasoning` lowers
+  // no metering key on either scenario. Other accounts haven't been read
+  // (H66a), and meteredBudgetOf maps neither to a budget.
   "gpt-6.2-sol": "Gpt_62_Sol_Reasoning",
   "gpt-6.2-astra": "Gpt_62_Astra_Reasoning",
 
@@ -179,21 +207,31 @@ const MODEL_TONES: Record<string, string> = {
   // GPT-6.3 Astra. StreamHub's validator rejected the tone on 2026-11-17 (docs
   // §45 F121); on 2026-12-14 it served a premium account on Chathub's included
   // and paid scenarios and over StreamHub, and self-IDed as the GPT-6 reasoning
-  // model with a 2025-12 cutoff. The web client's model selector doesn't list
-  // it. A non-premium account is refused it on both scenarios
-  // (`PremiumModelUnavailableForLicense`), and that account's metering map
-  // carries `GPT63AstraQuery*` at 0; a premium account's maps have no such
-  // key, and its turns lowered none (docs §70 F196). Routed on the included
-  // scenario, like GPT-6.2 Astra. The tool agent serves it on both scenarios on
-  // a premium account, and a non-premium account gets the licence refusal with
-  // the agent too, not the dead route (F197), so it is in neither agent set.
+  // model with a 2025-12 cutoff (on 2026-12-15 both scenarios still reported
+  // 2025-12 and gave low-effort puzzle results on a premium account not billed
+  // in credits, §72, §73 F221). A non-premium account is refused it on both
+  // scenarios (`PremiumModelUnavailableForLicense`), and that account's metering
+  // map carries `GPT63AstraQuery*` at 0; a premium account's maps have no such
+  // key, and its turns lowered none (docs §70 F196). On 2026-12-15 the web
+  // client's selector listed it for an account billed in Copilot credits ("uses
+  // credits"), with thinking levels low … max (TONE_THINKING_LEVELS); that
+  // account's maps carry the keys at 0 and its turns are served all the same
+  // (§73). Routed on the paid scenario (PAID_SCENARIO_TONES): the included one
+  // doesn't work a problem out. The tool agent serves it on both scenarios on a
+  // premium account, and a non-premium account gets the licence refusal with the
+  // agent too, not the dead route (F197), so it is in neither agent set.
   "gpt-6.3-astra": "Gpt_63_Astra_Reasoning",
 
   // GPT-6 Astra, a usage-billed (Copilot credits) model. Gated like
-  // `Gpt_6_Reasoning`: the BotConnection apology on the included scenario,
-  // served on the paid one (PAID_SCENARIO_TONES) and over StreamHub (F121). The
-  // web client's picker replaced it with GPT-6.2 Astra on 2026-11-17; the tone
-  // still serves.
+  // `Gpt_6_Reasoning` used to be: the BotConnection apology on the included
+  // scenario (3/3 on 2026-12-15), served on the paid one (PAID_SCENARIO_TONES)
+  // and over StreamHub (F121). On 2026-12-15 it solved 3/3 on the 8-house logic
+  // puzzle (median 234.9 s, `2025-12` cutoff verified through Nov 2025;
+  // strongest non-Claude tone and 2nd overall behind paid `Claude_Sonnet`,
+  // ahead of pooled paid `Claude_Opus` at 6/6 median 284.8 s and paid
+  // `Claude_Auto` at 5/6; tool agent supported on paid; docs §72).
+  // The web client's picker replaced it with GPT-6.2 Astra on 2026-11-17; the
+  // tone still serves.
   "gpt-6-astra": "Gpt_6_Astra_Reasoning",
 
   // Claude Fable 5.1 ("Fable 5.1" in the web client, marked "Uses credits").
@@ -249,6 +287,41 @@ export function getToneForModel(model: string): string {
     return SONNET_5_PATTERN.test(model) && !SONNET_5_5_PATTERN.test(model) ? "Claude_Sonnet_5" : "Claude_Sonnet";
   }
   return MODEL_TONES["m365-copilot"];
+}
+
+// --- Thinking levels ----------------------------------------------------------
+//
+// The web client's model selector gives some items a `thinkingLevels` list
+// (RefreshNavPane, scripts/chathub-tones.mjs), and its request carries the
+// picked level as `thinkingLevel`, beside `tone`, on StreamHub and Chathub alike
+// (docs/hypotheses.md §73). A turn without one gets the item's default: medium
+// for GPT-6.3 Astra, high for Fable. The server takes any string there (an
+// unknown one answered as if none was sent), so only a tone's own levels go out.
+const LOW_TO_MAX: readonly string[] = ["low", "medium", "high", "xhigh", "max"];
+
+export const TONE_THINKING_LEVELS: Readonly<Record<string, readonly string[]>> = {
+  Gpt_63_Astra_Reasoning: LOW_TO_MAX,
+  Claude_Fable: LOW_TO_MAX,
+};
+
+/** The thinking levels a model's tone takes on Chat, lowest first; none for most. */
+export function thinkingLevelsForModel(model: string): readonly string[] {
+  return TONE_THINKING_LEVELS[getToneForModel(model)] ?? [];
+}
+
+/**
+ * The `thinkingLevel` a turn sends for a request's `reasoning_effort`: the
+ * effort itself when the tone takes it (`minimal` and `none` as `low`, and
+ * `ultra`, Codex's level above `max`, as the tone's highest); null for a tone
+ * without levels, no effort, or a value the tone doesn't take.
+ */
+export function thinkingLevelFor(tone: string, effort: string | undefined): string | null {
+  const levels = TONE_THINKING_LEVELS[tone];
+  const asked = effort?.trim().toLowerCase();
+  if (!levels || !asked) return null;
+  if (asked === "ultra") return levels.at(-1) ?? null;
+  const wanted = asked === "minimal" || asked === "none" ? "low" : asked;
+  return levels.includes(wanted) ? wanted : null;
 }
 
 // --- Scenario / licenseType routing -----------------------------------------
@@ -307,14 +380,34 @@ const PAID_LICENSE_TYPE = "Premium";
  * who was elected pope in May 2025 (docs §71). Sending it here takes no route
  * from any account: a non-premium account is refused the model on both
  * scenarios.
+ *
+ * `Gpt_62_Sol_Reasoning` and `Gpt_62_Astra_Reasoning` are here for the same
+ * reason (docs §72, 2026-12-15): on the paid scenario (and StreamHub
+ * `officeweb`) they serve their 2026 models (`2026-06` and `2026-05`, verified
+ * against 2026 events without Bing, with two-message streamed commentary and
+ * deeper logic-puzzle reasoning), while on the included scenario both downgrade
+ * to a `2025-12` one-message model. `Gpt_62_Sol_Reasoning` spends its
+ * `GPT62SolQuery*` budget on both scenarios, `Gpt_62_Astra_Reasoning` lowers no
+ * metering key on either, and a non-premium account is refused both tones on
+ * the included scenario (`PremiumModelUnavailableForLicense`) and served no
+ * model on the paid scenario (§61 F171), so no account loses a route.
+ *
+ * `Gpt_63_Astra_Reasoning` too: on the included scenario it answered a counting
+ * problem in about 5 s without working it out, at every thinking level, and on
+ * the paid one (and under StreamHub's `officeweb`) it reasoned for 90 s or more
+ * at `max` and solved it (docs §73). A non-premium account is refused it on
+ * both scenarios (§70 F196).
  */
 export const PAID_SCENARIO_TONES: ReadonlySet<string> = new Set([
   "Claude_Opus",
   "Claude_Sonnet_5",
   "Gpt_6_Reasoning",
   "Gpt_6_Astra_Reasoning",
+  "Gpt_62_Sol_Reasoning",
+  "Gpt_62_Astra_Reasoning",
   "Claude_Auto",
   "Gpt_62_Chat",
+  "Gpt_63_Astra_Reasoning",
 ]);
 
 /**
@@ -512,13 +605,12 @@ export function toneUsesToolAgent(tone: string): boolean {
 
 /**
  * The agent decision for one tool request, with the `M365_FORCE_AGENT`
- * override applied: `1` always attaches it, `0` never does, anything else
- * leaves it to toneUsesToolAgent.
+ * override applied: `1` (or `true`/`on`/`yes`) always attaches it, `0` (or
+ * `false`/`off`/`no`) never does, anything else leaves it to toneUsesToolAgent.
  */
 export function toolRequestUsesAgent(tone: string): boolean {
-  const force = process.env.M365_FORCE_AGENT;
-  if (force === "1") return true;
-  if (force === "0") return false;
+  const force = optionalEnvFlag("M365_FORCE_AGENT");
+  if (force !== undefined) return force;
   return toneUsesToolAgent(tone);
 }
 
@@ -629,11 +721,10 @@ export function getStreamHubScenario(): ScenarioRouting {
  * built-in BizChat entry (`bizchat-as-gpt-scenario`, session.ts). With Work IQ on,
  * the client's default and the proxy's, M365 searches the user's work files
  * (OneDrive, SharePoint) on its own and answers from them, other people's
- * documents included (hypotheses §64 F182). On unless set to 0/off/false.
+ * documents included (hypotheses §64 F182). On unless set to 0/false/off/no.
  */
 export function workIqEnabled(): boolean {
-  const v = process.env.M365_WORK_IQ?.trim().toLowerCase();
-  return !(v === "0" || v === "off" || v === "false");
+  return envFlag("M365_WORK_IQ", true);
 }
 
 /** The included scenario: the one a non-premium account is served under. */
@@ -686,11 +777,12 @@ export function getScenarioForTone(tone: string): ScenarioRouting {
 }
 
 /**
- * The scenario a MODEL ID must be requested under: paid when its tone is
- * entitlement-gated (Opus, Sonnet 5, GPT-6) or when the ID itself selects the
- * paid model behind a shared tone (Sonnet 5.5); included when the ID selects
- * the included model behind a paid tone (Opus 4.8). This is what session.ts
- * routes on.
+ * The scenario a MODEL ID must be requested under: paid when its tone is in
+ * `PAID_SCENARIO_TONES` (Opus, Sonnet 5, GPT-6, GPT-6 Astra, GPT-6.2 Sol,
+ * GPT-6.2 Astra, `Claude_Auto`, GPT-6.2, GPT-6.3 Astra) or when the ID itself
+ * selects the paid model behind a shared tone (Sonnet 5.5); included when the
+ * ID selects the included model behind a paid tone (Opus 4.8). This is what
+ * session.ts routes on.
  */
 export function getScenarioForModel(model: string): ScenarioRouting {
   if (isIncludedOpusModel(model)) return routing(false);

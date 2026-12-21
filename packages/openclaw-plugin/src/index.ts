@@ -57,6 +57,8 @@ const MODEL_DISPLAY_NAMES: Record<string, string> = {
   "gpt-5.5-think-deeper": "GPT-5.5 Think Deeper",
   "m365-copilot": "M365 Copilot (Auto)",
   "auto": "M365 Auto",
+  "mai-flash": "MAI Flash",
+  "mai-auto": "MAI Flash",
   "quick": "GPT Quick",
   "think-deeper": "GPT Think Deeper",
   "gpt-5.4": "GPT-5.4 Think Deeper",
@@ -93,6 +95,8 @@ const REASONING_MODELS = new Set([
   "gpt-5.4", "gpt-5.4-think-deeper",
   "gpt-5.3-think-deeper",
   "gpt-5.2-think-deeper",
+  "mai-flash",
+  "mai-auto",
 ]);
 
 export function generateOpenClawConfig(proxyPort: number = 4141): OpenClawConfig {

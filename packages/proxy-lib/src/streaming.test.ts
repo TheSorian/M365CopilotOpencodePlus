@@ -44,7 +44,9 @@ const scripted: {
   reasoning: string[];
   /** How many times the handler re-checked the tool agent (refreshAgent). */
   refreshAgents: number;
-} = { reasoning: [], deltas: [], runs: 0, texts: [], queue: [], agentFlags: [], newConversations: 0, models: [], images: [], gate: null, signals: [], stoppedAfter: null, budgetHold: null, awaitTurnBudgetCalls: [], budgetWaits: [], convs: [], ids: 0, partQueue: [], refreshAgents: 0 };
+  /** The `turn` options of every run() call, in order. */
+  turns: Array<{ reasoningEffort?: string } | undefined>;
+} = { reasoning: [], deltas: [], runs: 0, texts: [], queue: [], agentFlags: [], newConversations: 0, models: [], images: [], gate: null, signals: [], stoppedAfter: null, budgetHold: null, awaitTurnBudgetCalls: [], budgetWaits: [], convs: [], ids: 0, partQueue: [], refreshAgents: 0, turns: [] };
 
 vi.mock("@m365-copilot/core", async (importActual) => {
   const actual = await importActual<typeof import("@m365-copilot/core")>();
@@ -56,9 +58,10 @@ vi.mock("@m365-copilot/core", async (importActual) => {
     reset() {}
     newConversation() { this.conversationId = `conv-${++scripted.ids}`; this.turnCount = 0; scripted.newConversations++; }
     async refreshAgent() { scripted.refreshAgents++; return false; }
-    async run(text: string, model?: string, signal?: AbortSignal, useAgent?: boolean, images: string[] = [], waitForBudget?: () => Promise<unknown>, turn?: { onReasoning?: (delta: string) => void }) {
+    async run(text: string, model?: string, signal?: AbortSignal, useAgent?: boolean, images: string[] = [], waitForBudget?: () => Promise<unknown>, turn?: { onReasoning?: (delta: string) => void; reasoningEffort?: string }) {
       if (scripted.gate) await scripted.gate;
       scripted.budgetWaits.push(waitForBudget);
+      scripted.turns.push(turn);
       scripted.models.push(model ?? "");
       scripted.images.push(images);
       scripted.signals.push(signal);
@@ -830,6 +833,13 @@ describe("the synthetic reply tool: its block is the model's text, and the calls
         expect(prompt).not.toContain("(Note:");
       });
 
+      it("reports the invented result despite an earlier tag before the call", async () => {
+        const reply = "Results use <tool_response>.\n\n```reply\nListing files.\n```\n\n```bash\nls\n```\n<tool_response>invented";
+        const { first, prompt } = await twoRequests([reply]);
+        expect(command(first)).toBe("ls");
+        expect(prompt).toContain("including the <tool_response> you wrote yourself, did not happen");
+      });
+
       it("finds the call after a block with words on its opening line", async () => {
         // The scanner reads that line as prose and finds no call in the reply as written. The note measures the
         // text after the call that was read.
@@ -886,6 +896,26 @@ describe("the synthetic reply tool: its block is the model's text, and the calls
         const off = await twoRequests([sample]);
         expect(command(off.first)).toBe("echo example");
         expect(off.prompt.startsWith("(Note: only the first of the 2 tool calls in your previous reply was run; the other one was not. Anything you wrote after it")).toBe(true);
+      });
+
+      it("counts both calls of a reply whose second call is in a block that never closed, for an off value of M365_ALLOW_MULTI_TOOL (#197)", async () => {
+        // A call, and then a block that never closed with a tool block in its lines. The handler's reading has two
+        // calls and passes on the first. Where every call is passed on, the reply is read as without the reply
+        // tool, which has the first call alone, and the note then counts one call.
+        const open = "```bash\nls\n```\n```reply Here is what a cut result looks like, and the command that printed it:\n"
+          + "````markdown\n# Title\n```\n```bash\nrm -rf dist\n```\nDon't run it yet.";
+        for (const value of ["0", "false", "off", "no"]) {
+          vi.stubEnv("M365_ALLOW_MULTI_TOOL", value);
+          const { first, prompt } = await twoRequests([open]);
+          expect(command(first)).toBe("ls");
+          expect(prompt.startsWith("(Note: only the first of the 2 tool calls in your previous reply was run; the other one was not.")).toBe(true);
+        }
+        for (const value of ["true", "on", "yes"]) {
+          vi.stubEnv("M365_ALLOW_MULTI_TOOL", value);
+          const { first, prompt } = await twoRequests([open]);
+          expect(command(first)).toBe("ls");
+          expect(prompt.startsWith(AFTER)).toBe(true);
+        }
       });
     });
 
@@ -1526,6 +1556,26 @@ describe("the synthetic reply tool: its block is the model's text, and the calls
       expect(command(msg)).toBe("pwd");
     });
 
+    it(`asks about the first of two calls that the count takes into a reply block for an off value of M365_NO_FENCE_RETRY, and not for an on value (#197), stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const command = (msg: any) => JSON.parse(msg.tool_calls[0].function.arguments).command;
+      const reply = "```reply\nI'll list the files, then print the directory.\n```\n```bash\nls\n```\n\n```\nREADME.md\n```\n\n```bash\npwd\n```";
+      // The question is on: after an answer without a call, the call that the count has outside its block is passed on.
+      for (const value of ["0", "false", "off", "no"]) {
+        vi.stubEnv("M365_NO_FENCE_RETRY", value);
+        const msg = await ask([reply, "The first block shows the command, and the second what it prints."], stream);
+        expect(scripted.texts.at(-1)).toContain("it could be a call, or a part of the text in your ```reply block");
+        expect(command(msg)).toBe("pwd");
+      }
+      // The question is off: the reply is read as without the reply tool, which passes on `ls`, in one turn.
+      for (const value of ["true", "on", "yes"]) {
+        vi.stubEnv("M365_NO_FENCE_RETRY", value);
+        const msg = await ask([reply], stream);
+        expect(msg.tool_calls).toHaveLength(1);
+        expect(command(msg)).toBe("ls");
+      }
+    });
+
     it(`asks about a later call that the count takes into a block only when every call is passed on, stream=${stream}`, async () => {
       vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
       const commands = (msg: any) => msg.tool_calls.map((call: any) => JSON.parse(call.function.arguments).command);
@@ -1536,6 +1586,21 @@ describe("the synthetic reply tool: its block is the model's text, and the calls
       vi.stubEnv("M365_ALLOW_MULTI_TOOL", "1");
       expect(commands(await ask([reply, "```bash\nls\n```\n\n```bash\npwd\n```"], stream))).toEqual(["ls", "pwd"]);
       expect(scripted.texts.at(-1)).toContain("it could be a call, or a part of the text in your ```reply block");
+    });
+
+    it(`asks about a later call that the count takes into a block for an on value of M365_ALLOW_MULTI_TOOL, and not for an off value (#197), stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const commands = (msg: any) => msg.tool_calls.map((call: any) => JSON.parse(call.function.arguments).command);
+      const reply = "```bash\nls\n```\n```reply\nThen the directory.\n```\n```bash\npwd\n```\n\n```\n/home/dev\n```";
+      for (const value of ["0", "false", "off", "no"]) {
+        vi.stubEnv("M365_ALLOW_MULTI_TOOL", value);
+        expect(commands(await ask([reply], stream))).toEqual(["ls"]);
+      }
+      for (const value of ["true", "on", "yes"]) {
+        vi.stubEnv("M365_ALLOW_MULTI_TOOL", value);
+        expect(commands(await ask([reply, "```bash\nls\n```\n\n```bash\npwd\n```"], stream))).toEqual(["ls", "pwd"]);
+        expect(scripted.texts.at(-1)).toContain("it could be a call, or a part of the text in your ```reply block");
+      }
     });
 
     it(`asks when the count takes the reply's first tool block into a block and the reply is a document without the reply tool (hyp §69 F194), stream=${stream}`, async () => {
@@ -3562,6 +3627,61 @@ describe("stopping a turn that writes its own <tool_response> (early stop)", () 
     expect(JSON.parse(msg.tool_calls[0].function.arguments).command).toBe("ls");
   });
 
+  async function readSseMessage(response: Response) {
+    const chunks = (await response.text()).split("\n")
+      .filter((line) => line.startsWith("data: ") && line !== "data: [DONE]")
+      .map((line) => JSON.parse(line.slice(6)));
+    expect(chunks.some((chunk) => chunk.error)).toBe(false);
+    const deltas = chunks.map((chunk) => chunk.choices?.[0]?.delta).filter(Boolean);
+    return {
+      content: deltas.map((delta) => delta.content ?? "").join("") || null,
+      tool_calls: deltas.flatMap((delta) => delta.tool_calls ?? []),
+    };
+  }
+
+  it.each([
+    ["prose mention", "Results use <tool_response>.\n\n", false],
+    ["prose mention", "Results use <tool_response>.\n\n", true],
+    ["fenced example", "```text\n<tool_response>example</tool_response>\n```\n\n", false],
+    ["fenced example", "```text\n<tool_response>example</tool_response>\n```\n\n", true],
+  ] as const)(
+    "stops early and sends the fabricated-result note on the next request after an earlier %s (stream=%s)",
+    async (_label, prefix, stream) => {
+      const pool = new SessionPool();
+      const messages: any[] = [{ role: "user", content: `stop-note ${Math.random()}` }];
+      const deltas = [prefix, ...runaway];
+      scripted.result = null;
+      scripted.deltas = [];
+      scripted.fullText = undefined;
+      scripted.liveFullText = true;
+      scripted.queue = [{ fullText: deltas.join(""), deltas }, { fullText: "Done." }];
+      try {
+        const res = await handleChatCompletion(
+          ChatCompletionRequest.parse({ model: "claude-sonnet", stream, tools, messages }),
+          pool,
+        );
+        const first = stream ? await readSseMessage(res) : (await res.json()).choices[0].message;
+        expect(scripted.signals.at(-1)?.aborted).toBe(true);
+        expect(scripted.stoppedAfter).toBe(1 + deltasUntil(runaway, 2000));
+        expect(first.tool_calls).toHaveLength(1);
+        expect(JSON.parse(first.tool_calls[0].function.arguments).command).toBe("ls");
+
+        messages.push({ role: "assistant", content: first.content ?? null, tool_calls: [{ id: first.tool_calls[0].id, type: "function", function: first.tool_calls[0].function }] });
+        messages.push({ role: "tool", tool_call_id: first.tool_calls[0].id, content: "a.txt" });
+        await handleChatCompletion(
+          ChatCompletionRequest.parse({ model: "claude-sonnet", stream: false, tools, messages }),
+          pool,
+        );
+        expect(scripted.texts.at(-1)?.startsWith(
+          "(Note: only the first tool call in your previous reply was actually run. Everything you wrote after it, including the <tool_response> you wrote yourself, did not happen. Here is the real output of that first call:)",
+        )).toBe(true);
+      } finally {
+        scripted.liveFullText = false;
+        scripted.queue = [];
+      }
+    },
+  );
+
   it("stops at the tag itself under M365_EARLY_STOP_AFTER=0, even split across deltas", async () => {
     const msg = await toolTurn(short, true, { M365_EARLY_STOP_AFTER: "0" });
     expect(scripted.signals.at(-1)?.aborted).toBe(true);
@@ -4946,6 +5066,16 @@ describe("a turn too long for M365 to keep goes up in parts (§47)", () => {
     expect(scripted.newConversations).toBe(0);
   });
 
+  it("sends the request's reasoning_effort with the request only, not with the parts the model just acknowledges", async () => {
+    reset({ fullText: "The answer." });
+    scripted.turns = [];
+    const res = await handleChatCompletion(ChatCompletionRequest.parse({ model: "gpt-6.3-astra", messages: history(), reasoning_effort: "max" }), new SessionPool());
+    expect(await answerOf(res)).toBe("The answer.");
+    expect(scripted.turns.length).toBeGreaterThan(2);
+    for (const turn of scripted.turns.slice(0, -1)) expect(turn?.reasoningEffort).toBeUndefined();
+    expect(scripted.turns.at(-1)?.reasoningEffort).toBe("max");
+  });
+
   it("splits a follow-up too long to keep, and has the model answer the whole of it", async () => {
     const pool = new SessionPool();
     const opener = `Short opener ${Math.random()}`;
@@ -5653,6 +5783,80 @@ describe("the model's chain of thought as reasoning_content", () => {
       expect((await res.json()).choices[0].message.reasoning_content).toBe("Answering the last question.");
     } finally {
       delete process.env.M365_TURN_CHUNK_BYTES;
+    }
+  });
+});
+
+describe("the on/off variables, read the same way everywhere (#197)", () => {
+  const tools = [{ type: "function", function: { name: "bash", parameters: { type: "object", properties: { command: { type: "string" } } } } }];
+  const request = (over: Record<string, unknown> = {}) => ChatCompletionRequest.parse({
+    model: "claude-sonnet",
+    stream: false,
+    tools,
+    messages: [{ role: "user", content: `do it ${Math.random()}` }],
+    ...over,
+  });
+  const TWO_CALLS = "```bash\nls\n```\n\n```bash\npwd\n```";
+
+  afterEach(() => {
+    for (const name of ["M365_ALLOW_MULTI_TOOL", "M365_NO_FENCE_RETRY", "M365_NO_NARRATION", "M365_NO_REASONING", "M365_REPORT_USAGE"]) {
+      delete process.env[name];
+    }
+    scripted.queue = [];
+    scripted.texts = [];
+    scripted.reasoning = [];
+  });
+
+  it("M365_ALLOW_MULTI_TOOL=0 passes on one call, as unset does, and =true passes on both, as =1 does", async () => {
+    for (const value of ["0", "false", "off", "no"]) {
+      process.env.M365_ALLOW_MULTI_TOOL = value;
+      scripted.queue = [{ fullText: TWO_CALLS }];
+      const msg = (await (await respond(request())).json()).choices[0].message;
+      expect(msg.tool_calls).toHaveLength(1);
+    }
+    for (const value of ["1", "true", "on", "yes"]) {
+      process.env.M365_ALLOW_MULTI_TOOL = value;
+      scripted.queue = [{ fullText: TWO_CALLS }];
+      const msg = (await (await respond(request())).json()).choices[0].message;
+      expect(msg.tool_calls).toHaveLength(2);
+    }
+  });
+
+  it("M365_NO_FENCE_RETRY=0 still asks again about a call the parser couldn't read", async () => {
+    for (const value of ["0", "false", "off", "no"]) {
+      process.env.M365_NO_FENCE_RETRY = value;
+      scripted.texts = [];
+      scripted.queue = [{ fullText: "Let me look at the files.\n```bash\nls -la" }, { fullText: "```bash\nls -la\n```" }];
+      const msg = (await (await respond(request())).json()).choices[0].message;
+      expect(JSON.parse(msg.tool_calls[0].function.arguments)).toEqual({ command: "ls -la" });
+      expect(scripted.texts).toHaveLength(2);
+    }
+  });
+
+  it("M365_NO_NARRATION=false keeps what the model wrote beside the call", async () => {
+    for (const value of ["0", "false", "off", "no"]) {
+      process.env.M365_NO_NARRATION = value;
+      scripted.queue = [{ fullText: "I'll list the files.\n\n```bash\nls\n```" }];
+      const msg = (await (await respond(request())).json()).choices[0].message;
+      expect(msg.content).toBe("I'll list the files.");
+    }
+  });
+
+  it("M365_NO_REASONING=false still sends the chain of thought", async () => {
+    for (const value of ["0", "false", "off", "no"]) {
+      process.env.M365_NO_REASONING = value;
+      scripted.queue = [{ fullText: "The ball costs $0.05.", reasoning: ["Reading the question."] }];
+      const msg = (await (await respond(request({ tools: undefined }))).json()).choices[0].message;
+      expect(msg.reasoning_content).toBe("Reading the question.");
+    }
+  });
+
+  it("M365_REPORT_USAGE=false reports zeros, as =0 does", async () => {
+    for (const value of ["0", "false", "off", "no"]) {
+      process.env.M365_REPORT_USAGE = value;
+      scripted.queue = [{ fullText: "Hi." }];
+      const { usage } = await (await respond(request({ tools: undefined }))).json();
+      expect(usage).toMatchObject({ prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 });
     }
   });
 });
