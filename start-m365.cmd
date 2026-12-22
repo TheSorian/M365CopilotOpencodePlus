@@ -1,3 +1,4 @@
+set M365_FEDERATED_LOGIN=1
 @echo off
 setlocal
 rem Arranca el proxy M365 Copilot en el puerto indicado (por defecto 4141).
