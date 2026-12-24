@@ -3576,7 +3576,7 @@ function scenarioNotServedResponse(model: string, routing: { scenario: string; t
 function premiumOnlyModelResponse(model: string): Response {
   return jsonResponse(502, {
     error: {
-      message: `M365 Copilot didn't serve ${model}: it returned InternalError on every attempt. ${model} is served only on a premium (paid Microsoft 365 Copilot) account; on any other account use claude-sonnet.`,
+      message: `M365 Copilot didn't serve ${model}: it returned InternalError on every attempt. ${model} requires a premium (paid Microsoft 365 Copilot) account. On a non-premium account, use gpt-5.5-think-deeper because the chat backend doesn't support Claude models for that account.`,
       type: "upstream_error",
       code: "model_route_unavailable",
     },

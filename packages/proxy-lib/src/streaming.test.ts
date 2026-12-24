@@ -3087,6 +3087,7 @@ describe("Opus 4.8 on an account that can't serve it (§24, §36)", () => {
     const err = (await res.json()).error;
     expect(err.code).toBe("model_route_unavailable");
     expect(err.message).toContain("premium");
+    expect(err.message).toContain("use gpt-5.5-think-deeper");
     expect(scripted.newConversations).toBe(0);
   }
 
