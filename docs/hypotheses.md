@@ -7084,12 +7084,6 @@ the proxy sends 43 over StreamHub), `optionsSets` or `allowedMessageTypes` turns
 the web client's `chat_request` for a GPT-6.2 Sol turn that shows a chain of thought, then add its extra
 fields to `cot-probe.mjs`'s turn one group at a time. Falsified if the web client shows none either.
 
-**App-mode nuance:** When the Windows Copilot app has the "Think deeper" mode enabled for model *GPT-6.2*
-(`Gpt_62_Chat`), the app displays *GPT-6.2* in its selector but actually forwards the **Reasoning** tone
-(e.g. `Gpt_6_Reasoning` or equivalent), which emits `ChainOfThoughtSummary` on non-code reasoning tasks.
-Our web-client captures confirm that `tone=Gpt_62_Chat` never produces any CoT; therefore the chain-of-thought
-seen under the "GPT-6.2" label in the app comes from the overridden Reasoning tone, not a hidden flag in the request.
-
 **Dec 21 2026, partial (n=1 per shape).** Same worked prompt (Pell pairs, x < 200), `Gpt_62_Astra_Reasoning`,
 Chathub, agent-less, premium account without credit billing. The proxy's own request
 (`scripts/cot-probe.mjs`, `scripts/cot-probe-out/2026-12-21T17-29-31-370Z.json`) and a request shaped like
@@ -7106,12 +7100,6 @@ the whole message: `ChainOfThoughtComposer` forwards only `contentOrigin: "Chain
 The model's own reasoning is still absent from both requests. Not settled: a captured live request from the app
 itself, and a tool turn, where the proxy attaches the agent and the code interpreter is off (F198).
 
-**App-mode nuance:** When the Windows Copilot app has the "Think deeper" mode enabled for model *GPT-6.2*
-(`Gpt_62_Chat`), the app displays *GPT-6.2* in its selector but actually forwards the **Reasoning** tone
-(e.g. `Gpt_6_Reasoning` or equivalent), which emits `ChainOfThoughtSummary` on non-code reasoning tasks.
-Our web-client captures confirm that `tone=Gpt_62_Chat` never produces any CoT; therefore the chain-of-thought
-seen under the "GPT-6.2" label in the app comes from the overridden Reasoning tone, not a hidden flag in the request.
-
 **Same day, the app screenshot.** The card the user attached is not the command. Its title is
 "Organizing final structure" and the line under it is "I'm focusing on creating a clear, structured
 analysis, ensuring I cite relevant sources and web references. I'll also address prior corrections
@@ -7120,7 +7108,9 @@ carefully and rank sources over 30." That is a reasoning summary. A research pro
 (`frames-cot-research/94d8b14c-cfb8-482d-9b0d-c0fa85d0cfb5.ndjson`) and the app-shaped request each
 carried only EarlyProgress and a `SearchResults` progress message ("Searching..." / "Buscando...")
 with `addToChainOfThought: true` and one search query. The screenshot's paragraph was not on either
-wire.
+wire. The screenshot was taken by the user with the app label "GPT-6.2"; that fact is direct evidence
+that an apparent GPT-6.2 turn can show a `ChainOfThoughtSummary` in the app. It does not identify the
+actual wire tone or route, and the supposed app-mode Reasoning-tone override remains unverified.
 
 **Same day, `Gpt_62_Chat` ("GPT-6.2" in the app selector, confirmed via `scripts/chathub-tones.mjs`).**
 The user confirmed the screenshot was taken with the model the app labels "GPT-6.2" (`Gpt_62_Chat`,
@@ -7153,14 +7143,26 @@ variants, `scenario=officeweb`, `licenseType=Premium`, Chathub).** Controlled ma
 - **`gpt-6.2-astra`** (`tone=Gpt_62_Astra_Reasoning`, proxy `OfficeWebPaidCopilot`, 27.6 s,
   `scripts/cot-probe-out/2026-12-21T18-52-37-692Z.json`): **0 `ChainOfThoughtSummary`**.
 
-**Conclusion for H50a (settled & falsified for GPT-6.2 family):** Two variables both matter — **model/tone AND task**:
+**Conclusion for H50a (open; no "never" claim is justified):**
 1. The web client DOES show `ChainOfThoughtSummary` when the backend sends it, proving our capture works and
    that the web client is not hiding it; and it depends on the task (when `Think deeper` delegates Pell to
    Code Interpreter it emits 0 summaries; on a non-code reasoning task it emits 3).
 2. On the exact same non-code reasoning prompt where Microsoft's own web client emitted 3 `ChainOfThoughtSummary`
    blocks under `Think deeper` (`tone=Reasoning`), **both `GPT-6.2` (`Gpt_62_Chat`) and `GPT-6.2 Sol`
    (`Gpt_62_Sol_Reasoning`) emitted 0** — even in Microsoft's own official web client with all 164 variants.
-   No hidden request flag in the web client turns on `ChainOfThoughtSummary` for GPT-6.2.
+3. The user's attached screenshot contradicts a blanket no-CoT conclusion for GPT-6.2 app turns. A later
+   live app turn with the selector on "GPT-6.2" sent `Gpt_62_Chat` and carried no summary. The screenshot
+   conversation itself was not captured, so H50a stays open.
+
+**Same day, live Windows Copilot app capture (n=1).** After the user signed in, the app selector was set to
+"GPT-6.2" and one research prompt was sent (rank and cite sources on the Spanish rail network). The
+decrypted Chathub request (`substrate.office.com/m365Copilot/Chathub/…`, `/tmp/opencode/m365-capture/`)
+carried `tone: "Gpt_62_Chat"`, `source: "officedesktop"`, `streamingMode: "ConciseWithPadding"`, 47
+`optionsSets`, Bing and Work search. The turn answered with a ranked source table. Progress was only
+`EarlyProgress` ("Poniéndolo en marcha…") and `SearchResults` ("Buscando…"), both with
+`addToChainOfThought: false`. **0 `ChainOfThoughtSummary`**. The finished answer showed no reasoning card.
+This identifies the app label "GPT-6.2" on a live turn. It does not capture the earlier conversation whose
+card said "Organizing final structure", so H50a stays open.
 ## 51. Oct 11 2026 — dropped tool calls: the fence shapes the scanner missed, and asking again for the rest
 
 A call the parser can't read is the worst failure the proxy has: the reply goes to the harness as prose,
